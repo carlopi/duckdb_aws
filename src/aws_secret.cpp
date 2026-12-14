@@ -386,17 +386,27 @@ static bool ContainerCredentialsEndpointSet(DatabaseInstance &db) {
 static constexpr int64_t MIN_STS_DURATION_SECONDS = 900;
 static constexpr int64_t MAX_STS_DURATION_SECONDS = 43200;
 
-//! The profile's duration_seconds key (the one the CLI reads for AssumeRole), 0 when absent or malformed
+//! The profile's duration_seconds key (the one the CLI reads for AssumeRole), 0 when absent.
+//! Validated against the AssumeRole API bounds like the DURATION_SECONDS parameter, so a bad
+//! profile value fails before the call with the key named instead of as an STS error.
 static int ParseProfileDurationSeconds(const Aws::Config::Profile &profile) {
 	auto value = profile.GetValue("duration_seconds");
 	if (value.empty()) {
 		return 0;
 	}
+	int64_t duration_seconds = 0;
 	try {
-		return std::stoi(string(value));
+		duration_seconds = std::stoll(string(value));
 	} catch (std::exception &) {
-		return 0;
+		duration_seconds = 0;
 	}
+	if (duration_seconds < MIN_STS_DURATION_SECONDS || duration_seconds > MAX_STS_DURATION_SECONDS) {
+		throw InvalidConfigurationException(
+		    "Profile '%s' sets duration_seconds = %s; it must be between %lld and %lld seconds (the AssumeRole "
+		    "limits; the role's MaxSessionDuration may cap it lower)",
+		    string(profile.GetName()), string(value), MIN_STS_DURATION_SECONDS, MAX_STS_DURATION_SECONDS);
+	}
+	return NumericCast<int>(duration_seconds);
 }
 
 //! AssumeRole credentials provider that keeps the real expiration and the STS error text.
@@ -518,7 +528,11 @@ public:
 				Aws::Config::Profile aws_profile = GetAwsProfile(profile, false);
 				aws_profile.SetName(profile);
 				aws_profile.SetRoleArn(assume_role_arn);
-				aws_profile.SetExternalId(external_id);
+				if (!external_id.empty()) {
+					// Only override: an EXTERNAL_ID parameter wins, but the profile's own
+					// external_id key keeps applying when the secret does not set one.
+					aws_profile.SetExternalId(external_id);
+				}
 				if (!source_profile.empty()) {
 					aws_profile.SetSourceProfile(source_profile);
 				} else if (profile_is_explicit && aws_profile.GetSourceProfile().empty() &&
@@ -739,8 +753,8 @@ public:
 	//! or the error STS answered the AssumeRole call with.
 	string GetFailureHelp() const {
 		string help;
-		if (sts_provider_hint) {
-			auto sts_error = sts_provider_hint->GetLastError();
+		for (const auto &sts_provider : sts_provider_hints) {
+			auto sts_error = sts_provider->GetLastError();
 			if (!sts_error.empty()) {
 				help += "\nSTS AssumeRole failed: " + sts_error;
 			}
@@ -767,7 +781,7 @@ public:
 			resolution_path.push_back(profile.GetName());
 		}
 		auto provider = BuildSTSProvider(db, profile, session_name_param, duration_seconds_param, resolution_path);
-		sts_provider_hint = provider;
+		sts_provider_hints.push_back(provider);
 		AddProvider(std::move(provider));
 	}
 
@@ -808,9 +822,13 @@ public:
 		if (!credential_source.empty()) {
 			base_provider = BuildCredentialSourceProvider(db, profile.GetName(), credential_source);
 			base_description = "credential_source '" + credential_source + "'";
+			if (StringUtil::Lower(credential_source) == "environment") {
+				base_description += " (AWS_ACCESS_KEY_ID / AWS_SECRET_ACCESS_KEY)";
+			}
 		} else if (!source_profile_name.empty()) {
-			base_provider = BuildSourceProfileProvider(db, profile, source_profile_name, resolution_path);
 			base_description = "source profile '" + source_profile_name + "'";
+			base_provider =
+			    BuildSourceProfileProvider(db, profile, source_profile_name, resolution_path, base_description);
 		}
 
 		Aws::Client::ClientConfiguration clientConfig = BuildClientConfigWithCa();
@@ -832,11 +850,14 @@ public:
 		                                                                std::move(base_provider), base_description);
 	}
 
-	//! The provider for a role profile's source_profile, recursing through role-carrying sources
+	//! The provider for a role profile's source_profile, recursing through role-carrying sources.
+	//! `base_description` names the source in the empty-credentials error; when the source profile
+	//! visibly defines no credential source at all, the keys looked for are named there too.
 	std::shared_ptr<Aws::Auth::AWSCredentialsProvider> BuildSourceProfileProvider(DatabaseInstance &db,
 	                                                                              const Aws::Config::Profile &profile,
 	                                                                              const string &source_profile_name,
-	                                                                              vector<string> &resolution_path) {
+	                                                                              vector<string> &resolution_path,
+	                                                                              string &base_description) {
 		auto source_profile = GetAwsProfile(source_profile_name, true);
 		bool already_resolving =
 		    std::find(resolution_path.begin(), resolution_path.end(), source_profile_name) != resolution_path.end();
@@ -850,6 +871,10 @@ public:
 				    "source_profile chain contains a cycle: %s; none of the profiles on it defines "
 				    "credentials of its own",
 				    StringUtil::Join(resolution_path, " -> "));
+			}
+			if (!ProfileHasOwnCredentials(source_profile)) {
+				base_description += " (which sets none of aws_access_key_id, sso_session/sso_start_url, "
+				                    "credential_process or login_session)";
 			}
 			return BuildNonRoleProfileProvider(db, source_profile, source_profile_name);
 		}
@@ -906,9 +931,10 @@ private:
 	string sso_profile_hint;
 	//! Likewise for a profile written by `aws login`
 	string login_profile_hint;
-	//! Set when the chain included an AssumeRole provider: a failed resolution can then surface
-	//! the error STS answered with.
-	std::shared_ptr<DuckDBSTSAssumeRoleCredentialsProvider> sts_provider_hint;
+	//! Set when the chain included AssumeRole providers: a failed resolution can then surface
+	//! the error STS answered with. One chain can carry several (e.g. CHAIN 'config;sts'), so
+	//! every provider's error is kept.
+	vector<std::shared_ptr<DuckDBSTSAssumeRoleCredentialsProvider>> sts_provider_hints;
 };
 
 static std::shared_ptr<Aws::Auth::AWSCredentialsProvider> BuildDefaultAwsCredentialsProvider(DatabaseInstance &db) {
@@ -935,13 +961,14 @@ string TryGetStringParam(CreateSecretInput &input, const string &param_name) {
 }
 
 static string ConstructErrorMessage(string chain, string profile, string assume_role, string external_id,
-                                    string web_identity_token_file, string session_name) {
+                                    string web_identity_token_file, string session_name, string source_profile,
+                                    int64_t duration_seconds) {
 	string verb = "create";
 	// these chains "generate" new aws keys. See their documentation in the header file
 	// https://github.com/aws/aws-sdk-cpp/blob/main/src/aws-cpp-sdk-core/include/aws/core/auth/AWSCredentialsProvider.h
 	// if a roll is assumed, secrets are also "generated"
 	if (chain == "sts" || chain == "sso" || chain == "instance" || chain == "container" || chain == "process" ||
-	    chain == "web_identity" || !assume_role.empty()) {
+	    chain == "web_identity" || chain == "login" || !assume_role.empty()) {
 		verb = "generate";
 	}
 	string prefix = StringUtil::Format("Secret Validation Failure: during `%s` using the following:\n", verb);
@@ -953,6 +980,9 @@ static string ConstructErrorMessage(string chain, string profile, string assume_
 	             ? prefix
 	             : prefix + StringUtil::Format("Web Identity Token File: '%s'\n", web_identity_token_file);
 	prefix = session_name.empty() ? prefix : prefix + StringUtil::Format("Session Name: '%s'\n", session_name);
+	prefix = source_profile.empty() ? prefix : prefix + StringUtil::Format("Source Profile: '%s'\n", source_profile);
+	prefix =
+	    duration_seconds == 0 ? prefix : prefix + StringUtil::Format("Duration Seconds: '%lld'\n", duration_seconds);
 	return prefix;
 }
 
@@ -1127,8 +1157,8 @@ unique_ptr<BaseSecret> CreateAWSSecretFromCredentialChain(ClientContext &context
 	}
 
 	if (credentials.IsEmpty() && require_credentials) {
-		string message =
-		    ConstructErrorMessage(chain, profile, assume_role, external_id, web_identity_token_file, session_name);
+		string message = ConstructErrorMessage(chain, profile, assume_role, external_id, web_identity_token_file,
+		                                       session_name, source_profile, duration_seconds);
 		if (chain_provider) {
 			message += chain_provider->GetFailureHelp();
 		}

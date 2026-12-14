@@ -77,6 +77,17 @@ region = eu-west-1
 
 [profile stub-cred-merged]
 region = eu-west-1
+
+[profile stub-external-id]
+external_id = profile-ext-id
+source_profile = stub-base
+region = eu-west-1
+
+[profile stub-bad-duration]
+role_arn = arn:aws:iam::111111111111:role/BadDurationRole
+source_profile = stub-base
+duration_seconds = 100
+region = eu-west-1
 EOF
 
 cat > "$STATE_DIR/aws_credentials" <<EOF
