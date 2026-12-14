@@ -151,6 +151,14 @@ jobs:
           eval "$(scripts/credential_dispatch_test/start_fixture.sh)"
           ./build/release/test/unittest test/sql/env/aws_secret_profile_dispatch.test
 
+      - name: Run offline STS stub env test
+        shell: bash
+        run: |
+          # Offline: a local stub plays the STS endpoint, see the test header
+          eval "$(scripts/sts_test/start_stub.sh)"
+          ./build/release/test/unittest test/sql/env/aws_secret_sts_stub.test
+          kill "$DUCKDB_AWS_STS_STUB_PID"
+
       - name: Run mitmproxy
         shell: bash
         run: |

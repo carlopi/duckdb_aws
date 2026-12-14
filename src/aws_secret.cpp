@@ -31,6 +31,7 @@
 #include <aws/identity-management/auth/STSAssumeRoleCredentialsProvider.h>
 #include <aws/rds/RDSClient.h>
 #include <aws/sts/STSClient.h>
+#include <aws/sts/model/AssumeRoleRequest.h>
 #include <fstream>
 #include <mutex>
 
@@ -274,6 +275,99 @@ static bool ContainerCredentialsEndpointSet(DatabaseInstance &db) {
 	return !relative_uri.empty() || !full_uri.empty();
 }
 
+//! AssumeRole bounds from the STS API; a role's MaxSessionDuration may cap the maximum lower.
+static constexpr int64_t MIN_STS_DURATION_SECONDS = 900;
+static constexpr int64_t MAX_STS_DURATION_SECONDS = 43200;
+
+//! The profile's duration_seconds key (the one the CLI reads for AssumeRole), 0 when absent or malformed
+static int ParseProfileDurationSeconds(const Aws::Config::Profile &profile) {
+	auto value = profile.GetValue("duration_seconds");
+	if (value.empty()) {
+		return 0;
+	}
+	try {
+		return std::stoi(string(value));
+	} catch (std::exception &) {
+		return 0;
+	}
+}
+
+//! AssumeRole credentials provider that keeps the real expiration and the STS error text.
+//! The SDK's STSAssumeRoleCredentialsProvider hides both: the credentials it returns carry the
+//! "never expires" sentinel (the real expiry stays in a private member), and an AssumeRole
+//! failure is only written to the SDK log, so neither the secret's expiration bookkeeping nor
+//! the Secret Validation Failure message could see them.
+class DuckDBSTSAssumeRoleCredentialsProvider : public Aws::Auth::AWSCredentialsProvider {
+public:
+	DuckDBSTSAssumeRoleCredentialsProvider(string role_arn_p, string session_name_p, string external_id_p,
+	                                       int duration_seconds_p, std::shared_ptr<Aws::STS::STSClient> sts_client_p)
+	    : role_arn(std::move(role_arn_p)), session_name(std::move(session_name_p)),
+	      external_id(std::move(external_id_p)), duration_seconds(duration_seconds_p),
+	      sts_client(std::move(sts_client_p)) {
+		if (session_name.empty()) {
+			// A session name is mandatory on the wire; generate a recognizable one like the SDK does
+			session_name = "duckdb-" + std::to_string(Aws::Utils::DateTime::CurrentTimeMillis());
+		}
+	}
+
+	//! Chain providers must not throw: a failed AssumeRole yields empty credentials and the
+	//! error text is kept for GetLastError.
+	Aws::Auth::AWSCredentials GetAWSCredentials() override {
+		std::lock_guard<std::mutex> guard(credentials_mutex);
+		if (cached_credentials.IsExpiredOrEmpty()) {
+			LoadCredentialsFromSTS();
+		}
+		return cached_credentials;
+	}
+
+	string GetLastError() const {
+		std::lock_guard<std::mutex> guard(credentials_mutex);
+		return last_error;
+	}
+
+	const string &GetSessionName() const {
+		return session_name;
+	}
+
+private:
+	void LoadCredentialsFromSTS() {
+		Aws::STS::Model::AssumeRoleRequest request;
+		request.WithRoleArn(role_arn).WithRoleSessionName(session_name).WithDurationSeconds(duration_seconds);
+		if (!external_id.empty()) {
+			request.SetExternalId(external_id);
+		}
+		auto outcome = sts_client->AssumeRole(request);
+		if (outcome.IsSuccess()) {
+			const auto &sts_credentials = outcome.GetResult().GetCredentials();
+			cached_credentials =
+			    Aws::Auth::AWSCredentials(sts_credentials.GetAccessKeyId(), sts_credentials.GetSecretAccessKey(),
+			                              sts_credentials.GetSessionToken(), sts_credentials.GetExpiration());
+			last_error.clear();
+			return;
+		}
+		cached_credentials = Aws::Auth::AWSCredentials();
+		const auto &error = outcome.GetError();
+		string exception_name = error.GetExceptionName();
+		string message = error.GetMessage();
+		if (exception_name.empty() && message.empty()) {
+			last_error = "no response from the STS endpoint";
+		} else if (exception_name.empty()) {
+			last_error = message;
+		} else {
+			last_error = exception_name + ": " + message;
+		}
+	}
+
+	string role_arn;
+	string session_name;
+	string external_id;
+	int duration_seconds;
+	std::shared_ptr<Aws::STS::STSClient> sts_client;
+	Aws::Auth::AWSCredentials cached_credentials;
+	string last_error;
+	mutable std::mutex credentials_mutex;
+};
+
 //! Generate a custom credential provider chain for authentication
 class DuckDBCustomAWSCredentialsProviderChain : public Aws::Auth::AWSCredentialsProviderChain {
 public:
@@ -281,7 +375,7 @@ public:
 	                                                 const bool require_credentials, const string &profile = "",
 	                                                 const string &assume_role_arn = "", const string &external_id = "",
 	                                                 const string &web_identity_token_file = "",
-	                                                 const string &session_name = "") {
+	                                                 const string &session_name = "", const int duration_seconds = 0) {
 		EnsureAwsSdkInitialized();
 		auto chain_list = StringUtil::Split(credential_chain, ';');
 
@@ -298,7 +392,7 @@ public:
 				aws_profile.SetName(profile);
 				aws_profile.SetRoleArn(assume_role_arn);
 				aws_profile.SetExternalId(external_id);
-				AddSTSProvider(aws_profile);
+				AddSTSProvider(aws_profile, session_name, duration_seconds);
 			} else if (item == "sso") {
 				AddSsoProvider(profile);
 			} else if (item == "env") {
@@ -357,7 +451,8 @@ public:
 				if (profile.empty()) {
 					AddProvider(std::make_shared<Aws::Auth::ProfileConfigFileAWSCredentialsProvider>());
 				} else {
-					AddConfigProvider(db, require_credentials, profile, assume_role_arn, external_id);
+					AddConfigProvider(db, require_credentials, profile, assume_role_arn, external_id, session_name,
+					                  duration_seconds);
 				}
 			} else {
 				throw InvalidInputException("Unknown provider found while parsing AWS credential chain string: '%s'",
@@ -367,7 +462,8 @@ public:
 	}
 
 	void AddConfigProvider(DatabaseInstance &db, const bool require_credentials, const string &profile_name,
-	                       const string &assume_role_arn, const string &external_id) {
+	                       const string &assume_role_arn, const string &external_id, const string &session_name = "",
+	                       const int duration_seconds = 0) {
 		auto profile = GetAwsProfile(profile_name, require_credentials);
 		if (!profile.GetRoleArn().empty() && !assume_role_arn.empty()) {
 			throw InvalidInputException(
@@ -388,7 +484,7 @@ public:
 		}
 		if (!profile.GetRoleArn().empty()) {
 			DUCKDB_LOG_DEBUG(db, "aws.CredentialChain: profile '%s' resolves via sts (role_arn set)", profile_name);
-			AddSTSProvider(profile);
+			AddSTSProvider(profile, session_name, duration_seconds);
 		} else {
 			AddProfileDispatchProvider(db, profile, profile_name);
 		}
@@ -450,32 +546,66 @@ public:
 	}
 
 	//! Actionable context appended to the Secret Validation Failure message when this chain
-	//! resolved no credentials, e.g. the `aws sso login` command that refreshes an SSO token.
+	//! resolved no credentials, e.g. the `aws sso login` command that refreshes an SSO token
+	//! or the error STS answered the AssumeRole call with.
 	string GetFailureHelp() const {
-		if (!sso_profile_hint.empty()) {
-			return DescribeSsoLoginHelp(sso_profile_hint);
+		string help;
+		if (sts_provider_hint) {
+			auto sts_error = sts_provider_hint->GetLastError();
+			if (!sts_error.empty()) {
+				help += "\nSTS AssumeRole failed: " + sts_error;
+			}
 		}
-		return "";
+		if (!sso_profile_hint.empty()) {
+			help += DescribeSsoLoginHelp(sso_profile_hint);
+		}
+		return help;
 	}
 
-	void AddSTSProvider(const Aws::Config::Profile &profile) {
+	void AddSTSProvider(const Aws::Config::Profile &profile, const string &session_name_param = "",
+	                    const int duration_seconds_param = 0) {
 		string assume_role_arn = profile.GetRoleArn();
 		string external_id = profile.GetExternalId();
-		Aws::Client::ClientConfiguration clientConfig = BuildClientConfigWithCa();
-		auto sts_client = std::make_shared<Aws::STS::STSClient>(clientConfig);
-		if (!external_id.empty()) {
-			AddProvider(std::make_shared<Aws::Auth::STSAssumeRoleCredentialsProvider>(
-			    assume_role_arn, Aws::String(), external_id, Aws::Auth::DEFAULT_CREDS_LOAD_FREQ_SECONDS, sts_client));
-		} else {
-			AddProvider(std::make_shared<Aws::Auth::STSAssumeRoleCredentialsProvider>(
-			    assume_role_arn, Aws::String(), Aws::String(), Aws::Auth::DEFAULT_CREDS_LOAD_FREQ_SECONDS, sts_client));
+		// The SESSION_NAME secret parameter wins; otherwise the profile's role_session_name,
+		// the key the CLI reads; the provider generates a name when both are absent.
+		string session_name = session_name_param;
+		if (session_name.empty()) {
+			session_name = profile.GetValue("role_session_name");
 		}
+		// DURATION_SECONDS wins over the profile's duration_seconds; the STS default is 900s.
+		int duration_seconds = duration_seconds_param;
+		if (duration_seconds == 0) {
+			duration_seconds = ParseProfileDurationSeconds(profile);
+		}
+		if (duration_seconds == 0) {
+			duration_seconds = Aws::Auth::DEFAULT_CREDS_LOAD_FREQ_SECONDS;
+		}
+		Aws::Client::ClientConfiguration clientConfig = BuildClientConfigWithCa();
+		if (!profile.GetName().empty()) {
+			// Resolve the client's region the way the SDK resolves it for a named profile
+			clientConfig.profileName = profile.GetName();
+		}
+		// The generated STSClient never consults configured endpoints itself (its smithy base
+		// resolves built-ins with an empty service name), so AWS_ENDPOINT_URL_STS and a profile's
+		// `services` endpoint_url would be silently ignored; resolve them here.
+		auto endpoint = Aws::Config::EndpointResolver::EndpointSource("sts", profile.GetName());
+		if (!endpoint.empty()) {
+			clientConfig.endpointOverride = endpoint;
+		}
+		auto sts_client = std::make_shared<Aws::STS::STSClient>(clientConfig);
+		auto provider = std::make_shared<DuckDBSTSAssumeRoleCredentialsProvider>(
+		    assume_role_arn, session_name, external_id, duration_seconds, std::move(sts_client));
+		sts_provider_hint = provider;
+		AddProvider(std::move(provider));
 	}
 
 private:
 	//! Set when the chain included an SSO provider: the profile it reads, so a failed resolution
 	//! can name the `aws sso login --profile <name>` command that fixes it.
 	string sso_profile_hint;
+	//! Set when the chain included an AssumeRole provider: a failed resolution can then surface
+	//! the error STS answered with.
+	std::shared_ptr<DuckDBSTSAssumeRoleCredentialsProvider> sts_provider_hint;
 };
 
 static std::shared_ptr<Aws::Auth::AWSCredentialsProvider> BuildDefaultAwsCredentialsProvider(DatabaseInstance &db) {
@@ -587,6 +717,18 @@ unique_ptr<BaseSecret> CreateAWSSecretFromCredentialChain(ClientContext &context
 	string session_name = TryGetStringParam(input, "session_name");
 	string validation = StringUtil::Lower(TryGetStringParam(input, "validation"));
 
+	int duration_seconds = 0;
+	auto duration_entry = input.options.find("duration_seconds");
+	if (duration_entry != input.options.end()) {
+		auto duration_value = duration_entry->second.GetValue<int64_t>();
+		if (duration_value < MIN_STS_DURATION_SECONDS || duration_value > MAX_STS_DURATION_SECONDS) {
+			throw InvalidInputException("DURATION_SECONDS must be between %lld and %lld seconds (the AssumeRole "
+			                            "limits; the role's MaxSessionDuration may cap it lower), got %lld",
+			                            MIN_STS_DURATION_SECONDS, MAX_STS_DURATION_SECONDS, duration_value);
+		}
+		duration_seconds = NumericCast<int>(duration_value);
+	}
+
 	if (!assume_role.empty() && chain.empty()) {
 		throw InvalidConfigurationException("Must pass CHAIN value when passing ASSUME_ROLE_ARN");
 	}
@@ -651,7 +793,7 @@ unique_ptr<BaseSecret> CreateAWSSecretFromCredentialChain(ClientContext &context
 	if (!chain.empty()) {
 		chain_provider = Aws::MakeShared<DuckDBCustomAWSCredentialsProviderChain>(
 		    "DuckDBCustomChain", *context.db, chain, require_credentials, profile, assume_role, external_id,
-		    web_identity_token_file, session_name);
+		    web_identity_token_file, session_name, duration_seconds);
 		credentials = chain_provider->GetAWSCredentials();
 	} else {
 		if (input.options.find("profile") != input.options.end()) {
@@ -669,7 +811,8 @@ unique_ptr<BaseSecret> CreateAWSSecretFromCredentialChain(ClientContext &context
 		// which dispatches on the profile's contents.
 		chain = "config";
 		chain_provider = Aws::MakeShared<DuckDBCustomAWSCredentialsProviderChain>(
-		    "DuckDBCustomChain", *context.db, chain, require_credentials, profile, assume_role, external_id);
+		    "DuckDBCustomChain", *context.db, chain, require_credentials, profile, assume_role, external_id, "",
+		    session_name, duration_seconds);
 		credentials = chain_provider->GetAWSCredentials();
 	}
 
@@ -739,7 +882,9 @@ unique_ptr<BaseSecret> CreateAWSSecretFromCredentialChain(ClientContext &context
 		// Store credential expiration as epoch milliseconds so consumers (e.g., duckdb-iceberg)
 		// can refresh proactively at ~80% TTL instead of guessing with a fixed timer.
 		int64_t now_epoch_ms = Timestamp::GetEpochMs(Timestamp::GetCurrentTimestamp());
-		int64_t fallback_epoch_ms = now_epoch_ms + (Aws::Auth::DEFAULT_CREDS_LOAD_FREQ_SECONDS * 1000LL);
+		int64_t fallback_duration_seconds =
+		    duration_seconds > 0 ? duration_seconds : Aws::Auth::DEFAULT_CREDS_LOAD_FREQ_SECONDS;
+		int64_t fallback_epoch_ms = now_epoch_ms + (fallback_duration_seconds * 1000LL);
 		// AWSCredentials defaults m_expiration to time_point::max ("never expires"), so a provider
 		// that never sets an expiry reports a sentinel in year 294247, not a real one. The instance
 		// chain always lands there: the SDK's IMDS loader drops the Expiration field even though
@@ -752,15 +897,11 @@ unique_ptr<BaseSecret> CreateAWSSecretFromCredentialChain(ClientContext &context
 		auto expiration_ms = expiration.Millis();
 		const int64_t ten_years_ms = 10LL * 365 * 24 * 60 * 60 * 1000;
 		bool real_expiration = expiration_ms > now_epoch_ms && expiration_ms - now_epoch_ms < ten_years_ms;
-		if (chain == "sts") {
-			// For the STS chain we cannot read the real expiration from `credentials.GetExpiration()`:
-			// the SDK's STSAssumeRoleCredentialsProvider builds the returned AWSCredentials with the
-			// 3-arg constructor, which leaves m_expiration at its default sentinel (time_point::max,
-			// i.e. year 294247). The true expiry is kept private in the provider's m_expiry and is
-			// never exposed. Since we always request STS credentials with a duration of
-			// DEFAULT_CREDS_LOAD_FREQ_SECONDS, compute the expiration from now() + that duration.
-			result->secret_map["expiration_epoch_ms"] = Value::BIGINT(fallback_epoch_ms);
-		} else if (real_expiration) {
+		// AssumeRole credentials carry the expiration STS answered with (the AssumeRole provider
+		// here preserves it), so the sts/config role paths take the real_expiration branch; the
+		// fallback covers providers that never report one, using the requested duration when the
+		// secret has one.
+		if (real_expiration) {
 			result->secret_map["expiration_epoch_ms"] = Value::BIGINT(expiration_ms);
 		} else {
 			result->secret_map["expiration_epoch_ms"] = Value::BIGINT(fallback_epoch_ms);
@@ -894,6 +1035,8 @@ void CreateAwsSecretFunctions::Register(ExtensionLoader &loader) {
 		cred_chain_function.named_parameters["external_id"] = LogicalType::VARCHAR;
 		cred_chain_function.named_parameters["web_identity_token_file"] = LogicalType::VARCHAR;
 		cred_chain_function.named_parameters["session_name"] = LogicalType::VARCHAR;
+		// AssumeRole session length; falls back to the profile's duration_seconds, then the STS default (900)
+		cred_chain_function.named_parameters["duration_seconds"] = LogicalType::BIGINT;
 
 		cred_chain_function.named_parameters["http_proxy"] = LogicalType::VARCHAR;
 		cred_chain_function.named_parameters["http_proxy_username"] = LogicalType::VARCHAR;

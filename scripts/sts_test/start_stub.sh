@@ -1,0 +1,72 @@
+#!/usr/bin/env bash
+# Launches the offline STS stub for test/sql/env/aws_secret_sts_stub.test and prints the
+# environment the test needs. Typical use:
+#
+#   eval "$(scripts/sts_test/start_stub.sh)"
+#   build/release/test/unittest test/sql/env/aws_secret_sts_stub.test
+#   kill "$DUCKDB_AWS_STS_STUB_PID"
+#
+# AssumeRole requests reach the local stub through AWS_ENDPOINT_URL_STS (which the
+# credential_chain STS client resolves the way the CLI does); the stub logs every request
+# and answers canned credentials, so sessions names, durations, external ids and the real
+# expiration can be asserted without contacting AWS. The stub refuses DurationSeconds
+# above <state>/max_duration.txt with the exact ValidationError document real STS sends.
+set -euo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+STATE_DIR="${1:-$(mktemp -d /tmp/duckdb_aws_sts_stub.XXXXXX)}"
+PYTHON="${PYTHON:-python3}"
+
+mkdir -p "$STATE_DIR"
+
+cat > "$STATE_DIR/aws_config" <<EOF
+[profile stub-role]
+role_arn = arn:aws:iam::111111111111:role/StubRole
+source_profile = stub-base
+role_session_name = profile-session-name
+duration_seconds = 1800
+region = eu-west-1
+
+[profile stub-role-plain]
+role_arn = arn:aws:iam::111111111111:role/StubRole
+source_profile = stub-base
+region = eu-west-1
+EOF
+
+cat > "$STATE_DIR/aws_credentials" <<EOF
+[stub-base]
+aws_access_key_id = stub_base_key
+aws_secret_access_key = stub_base_secret
+
+[default]
+aws_access_key_id = stub_default_key
+aws_secret_access_key = stub_default_secret
+EOF
+
+# AssumeRole calls above this duration get the MaxSessionDuration ValidationError
+echo 3600 > "$STATE_DIR/max_duration.txt"
+: > "$STATE_DIR/requests.log"
+
+"$PYTHON" -I "$SCRIPT_DIR/stub_sts_server.py" "$STATE_DIR" > "$STATE_DIR/server.out" 2> "$STATE_DIR/server.err" &
+SERVER_PID=$!
+
+PORT=""
+for _ in $(seq 1 50); do
+    PORT="$(sed -n 's/^LISTENING //p' "$STATE_DIR/server.out" 2>/dev/null | head -n1)"
+    [ -n "$PORT" ] && break
+    sleep 0.1
+done
+if [ -z "$PORT" ]; then
+    kill "$SERVER_PID" 2>/dev/null || true
+    echo "echo 'stub STS server failed to start; see $STATE_DIR/server.err' >&2; false"
+    exit 1
+fi
+
+echo "export DUCKDB_AWS_STS_STUB_STATE=$STATE_DIR"
+echo "export DUCKDB_AWS_STS_STUB_PID=$SERVER_PID"
+echo "export AWS_ENDPOINT_URL_STS=http://127.0.0.1:$PORT"
+echo "export AWS_CONFIG_FILE=$STATE_DIR/aws_config"
+echo "export AWS_SHARED_CREDENTIALS_FILE=$STATE_DIR/aws_credentials"
+echo "export AWS_ACCESS_KEY_ID=stub_env_key"
+echo "export AWS_SECRET_ACCESS_KEY=stub_env_secret"
+echo "export AWS_REGION=eu-west-1"
