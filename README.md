@@ -38,9 +38,10 @@ CREATE SECRET aws_secret (TYPE s3, PROVIDER credential_chain);
 ```
 
 Without a `CHAIN`, the SDK default chain runs (environment, profile, web identity, SSO,
-`aws login`, container, instance metadata). When it yields nothing — or when `PROFILE` is given —
-the named profile (or the one `AWS_PROFILE` selects, else `default`) is resolved by **dispatching
-on the profile's own contents**, the way the AWS CLI does, in this order:
+`aws login`, container, instance metadata); with an explicit `PROFILE`, that profile's static
+keys. When that yields nothing — or always under `CHAIN 'config'` — the named profile (or the
+one `AWS_PROFILE` selects, else `default`) is resolved by **dispatching on the profile's own
+contents**, the way the AWS CLI does, in this order:
 
 1. `role_arn` — assume the role through STS (see below)
 2. `sso_session` / `sso_start_url` — IAM Identity Center (SSO)
