@@ -28,6 +28,76 @@ Point `VCPKG_TOOLCHAIN_PATH` at that checkout when building:
 VCPKG_TOOLCHAIN_PATH=~/vcpkg/scripts/buildsystems/vcpkg.cmake GEN=ninja make
 ```
 
+## AWS credentials: the `credential_chain` secret provider
+
+The extension registers the `credential_chain` provider for the `s3`, `r2`, `gcs`, `aws` and `rds`
+secret types. It resolves credentials through the AWS SDK and stores the result in the secret:
+
+```sql
+CREATE SECRET aws_secret (TYPE s3, PROVIDER credential_chain);
+```
+
+Without a `CHAIN`, the SDK default chain runs (environment, profile, web identity, SSO,
+`aws login`, container, instance metadata). When it yields nothing — or when `PROFILE` is given —
+the named profile (or the one `AWS_PROFILE` selects, else `default`) is resolved by **dispatching
+on the profile's own contents**, the way the AWS CLI does, in this order:
+
+1. `role_arn` — assume the role through STS (see below)
+2. `sso_session` / `sso_start_url` — IAM Identity Center (SSO)
+3. static keys in the shared credentials file
+4. `credential_process`
+5. static keys in the config file
+6. `login_session` — an `aws login` browser session
+
+An SSO profile without a usable cached token fails with the exact command that fixes it:
+
+```
+The profile 'dev' uses AWS IAM Identity Center (SSO) and no SSO token is cached for it.
+Run `aws sso login --profile dev` and retry.
+```
+
+(or `... the cached SSO token has expired. Run `aws sso login --profile dev` and retry.` when a
+token is cached but has run out). An `aws login` profile that produces no credentials likewise
+names `aws login --profile <name>`.
+
+### Explicit chains
+
+`CHAIN` takes a `;`-separated list of providers to try in order:
+`env`, `config` (profile dispatch as above), `sso`, `sts`, `web_identity`, `process`, `container`,
+`instance`, `login`.
+
+### Assuming roles (STS)
+
+A role is assumed either through a profile carrying `role_arn` (`CHAIN 'config'`) or explicitly:
+
+```sql
+CREATE SECRET role_secret (
+    TYPE s3,
+    PROVIDER credential_chain,
+    CHAIN 'sts',
+    ASSUME_ROLE_ARN 'arn:aws:iam::123456789012:role/MyRole',
+    SOURCE_PROFILE 'base',          -- whose credentials sign the AssumeRole call
+    SESSION_NAME 'my-session',      -- role session name (CloudTrail); falls back to the
+                                    -- profile's role_session_name, else a generated duckdb-<ms>
+    DURATION_SECONDS 3600,          -- session length, 900..43200; falls back to the profile's
+                                    -- duration_seconds, else the STS default of 900
+    REGION 'eu-west-1'
+);
+```
+
+- The AssumeRole call is signed with the source profile's credentials: `SOURCE_PROFILE`, else the
+  profile's `source_profile` key (resolved recursively, so SSO → role → role chains work; cycles
+  are reported), else — for `CHAIN 'sts', PROFILE 'x'` — the profile `x` itself, like
+  `aws sts assume-role --profile x`. A profile's `credential_source` key
+  (`Environment` / `Ec2InstanceMetadata` / `EcsContainer`) is honoured too.
+- The secret stores the expiration STS answers with (`expiration_epoch_ms`), and `REFRESH` defaults
+  to `auto`, so consumers re-run the chain when the session expires.
+- A failed AssumeRole surfaces STS's own error, e.g.
+  `STS AssumeRole failed: ValidationError: The requested DurationSeconds exceeds the
+  MaxSessionDuration set for this role.`
+- The STS endpoint honours `AWS_ENDPOINT_URL_STS` and a profile's `services` / `endpoint_url`
+  configuration.
+
 ## Credentials and S3 endpoints
 
 The main credential documentation lives on the
