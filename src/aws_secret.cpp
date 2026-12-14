@@ -32,6 +32,7 @@
 #include <aws/rds/RDSClient.h>
 #include <aws/sts/STSClient.h>
 #include <aws/sts/model/AssumeRoleRequest.h>
+#include <algorithm>
 #include <fstream>
 #include <mutex>
 
@@ -223,6 +224,13 @@ static bool ProfileUsesSso(const Aws::Config::Profile &profile) {
 	return profile.IsSsoSessionSet() || !profile.GetSsoStartUrl().empty();
 }
 
+//! Whether the profile itself defines a non-role credential source: static keys (GetAwsProfile
+//! merges both files, so keys from either are visible), SSO, or a credential_process. This is
+//! what a role profile that names itself as source_profile resolves its base credentials to.
+static bool ProfileHasOwnCredentials(const Aws::Config::Profile &profile) {
+	return ProfileUsesSso(profile) || !profile.GetCredentialProcess().empty() || !profile.GetCredentials().IsEmpty();
+}
+
 //! The path of the cached SSO token for a profile: <profile dir>/sso/cache/<sha1 hex>.json, keyed on
 //! the sso_session name when the profile has one and on the legacy sso_start_url otherwise, exactly
 //! as the SDK's SSOCredentialsProvider / SSOBearerTokenProvider compute it.
@@ -300,10 +308,13 @@ static int ParseProfileDurationSeconds(const Aws::Config::Profile &profile) {
 class DuckDBSTSAssumeRoleCredentialsProvider : public Aws::Auth::AWSCredentialsProvider {
 public:
 	DuckDBSTSAssumeRoleCredentialsProvider(string role_arn_p, string session_name_p, string external_id_p,
-	                                       int duration_seconds_p, std::shared_ptr<Aws::STS::STSClient> sts_client_p)
+	                                       int duration_seconds_p, std::shared_ptr<Aws::STS::STSClient> sts_client_p,
+	                                       std::shared_ptr<Aws::Auth::AWSCredentialsProvider> base_provider_p = nullptr,
+	                                       string base_description_p = "")
 	    : role_arn(std::move(role_arn_p)), session_name(std::move(session_name_p)),
 	      external_id(std::move(external_id_p)), duration_seconds(duration_seconds_p),
-	      sts_client(std::move(sts_client_p)) {
+	      sts_client(std::move(sts_client_p)), base_provider(std::move(base_provider_p)),
+	      base_description(std::move(base_description_p)) {
 		if (session_name.empty()) {
 			// A session name is mandatory on the wire; generate a recognizable one like the SDK does
 			session_name = "duckdb-" + std::to_string(Aws::Utils::DateTime::CurrentTimeMillis());
@@ -331,6 +342,14 @@ public:
 
 private:
 	void LoadCredentialsFromSTS() {
+		// When the base credentials come from a known source (a source_profile, a credential_source),
+		// check them before the call: an unsigned AssumeRole would only produce a generic STS error,
+		// while naming the base profile that yielded nothing makes the failure actionable.
+		if (base_provider && base_provider->GetAWSCredentials().IsEmpty()) {
+			cached_credentials = Aws::Auth::AWSCredentials();
+			last_error = base_description + " yielded no credentials to assume the role with";
+			return;
+		}
 		Aws::STS::Model::AssumeRoleRequest request;
 		request.WithRoleArn(role_arn).WithRoleSessionName(session_name).WithDurationSeconds(duration_seconds);
 		if (!external_id.empty()) {
@@ -363,6 +382,11 @@ private:
 	string external_id;
 	int duration_seconds;
 	std::shared_ptr<Aws::STS::STSClient> sts_client;
+	//! The provider the AssumeRole call's own credentials come from, when the profile names one
+	//! (source_profile / credential_source); the sts_client holds the same provider for signing.
+	std::shared_ptr<Aws::Auth::AWSCredentialsProvider> base_provider;
+	//! Where those base credentials come from, for the error message (e.g. "source profile 'dev'")
+	string base_description;
 	Aws::Auth::AWSCredentials cached_credentials;
 	string last_error;
 	mutable std::mutex credentials_mutex;
@@ -375,7 +399,9 @@ public:
 	                                                 const bool require_credentials, const string &profile = "",
 	                                                 const string &assume_role_arn = "", const string &external_id = "",
 	                                                 const string &web_identity_token_file = "",
-	                                                 const string &session_name = "", const int duration_seconds = 0) {
+	                                                 const string &session_name = "", const int duration_seconds = 0,
+	                                                 const string &source_profile = "",
+	                                                 const bool profile_is_explicit = false) {
 		EnsureAwsSdkInitialized();
 		auto chain_list = StringUtil::Split(credential_chain, ';');
 
@@ -383,16 +409,27 @@ public:
 			// could not find the profile in the name
 			if (item == "sts") {
 				// STS chain in Create Secret statement.
-				Aws::Config::Profile aws_profile;
 				if (assume_role_arn.empty()) {
 					throw InvalidConfigurationException(
 					    "Chain value 'STS' is only supported with an ASSUME_ROLE_ARN value. "
 					    "If the selected profile uses STS, add \"CHAIN 'config'\"");
 				}
+				// Start from the named profile (when it exists) so its role_session_name /
+				// duration_seconds / source_profile keys apply, then overlay the secret's options.
+				Aws::Config::Profile aws_profile = GetAwsProfile(profile, false);
 				aws_profile.SetName(profile);
 				aws_profile.SetRoleArn(assume_role_arn);
 				aws_profile.SetExternalId(external_id);
-				AddSTSProvider(aws_profile, session_name, duration_seconds);
+				if (!source_profile.empty()) {
+					aws_profile.SetSourceProfile(source_profile);
+				} else if (profile_is_explicit && aws_profile.GetSourceProfile().empty() &&
+				           ProfileHasOwnCredentials(aws_profile)) {
+					// `CHAIN 'sts', PROFILE 'x'` means: assume the role with x's credentials, like
+					// `aws sts assume-role --profile x`. Without this, the base credentials silently
+					// came from the SDK default chain and the PROFILE did nothing (#120).
+					aws_profile.SetSourceProfile(profile);
+				}
+				AddSTSProvider(db, aws_profile, session_name, duration_seconds);
 			} else if (item == "sso") {
 				AddSsoProvider(profile);
 			} else if (item == "env") {
@@ -452,7 +489,7 @@ public:
 					AddProvider(std::make_shared<Aws::Auth::ProfileConfigFileAWSCredentialsProvider>());
 				} else {
 					AddConfigProvider(db, require_credentials, profile, assume_role_arn, external_id, session_name,
-					                  duration_seconds);
+					                  duration_seconds, source_profile);
 				}
 			} else {
 				throw InvalidInputException("Unknown provider found while parsing AWS credential chain string: '%s'",
@@ -463,7 +500,7 @@ public:
 
 	void AddConfigProvider(DatabaseInstance &db, const bool require_credentials, const string &profile_name,
 	                       const string &assume_role_arn, const string &external_id, const string &session_name = "",
-	                       const int duration_seconds = 0) {
+	                       const int duration_seconds = 0, const string &source_profile = "") {
 		auto profile = GetAwsProfile(profile_name, require_credentials);
 		if (!profile.GetRoleArn().empty() && !assume_role_arn.empty()) {
 			throw InvalidInputException(
@@ -476,15 +513,24 @@ public:
 			    "defined in secret statement",
 			    profile.GetExternalId(), profile_name, external_id);
 		}
+		if (!profile.GetSourceProfile().empty() && !source_profile.empty() &&
+		    profile.GetSourceProfile() != source_profile) {
+			throw InvalidInputException("Ambiguous source profile. source_profile '%s' defined in profile '%s'. "
+			                            "source_profile '%s' defined in secret statement",
+			                            profile.GetSourceProfile(), profile_name, source_profile);
+		}
 		if (profile.GetRoleArn().empty() && !assume_role_arn.empty()) {
 			profile.SetRoleArn(assume_role_arn);
 		}
 		if (profile.GetExternalId().empty() && !external_id.empty()) {
 			profile.SetExternalId(external_id);
 		}
+		if (profile.GetSourceProfile().empty() && !source_profile.empty()) {
+			profile.SetSourceProfile(source_profile);
+		}
 		if (!profile.GetRoleArn().empty()) {
 			DUCKDB_LOG_DEBUG(db, "aws.CredentialChain: profile '%s' resolves via sts (role_arn set)", profile_name);
-			AddSTSProvider(profile, session_name, duration_seconds);
+			AddSTSProvider(db, profile, session_name, duration_seconds);
 		} else {
 			AddProfileDispatchProvider(db, profile, profile_name);
 		}
@@ -496,12 +542,17 @@ public:
 	//! credential_process profile resolved through it silently yields no credentials.
 	void AddProfileDispatchProvider(DatabaseInstance &db, const Aws::Config::Profile &profile,
 	                                const string &profile_name) {
+		AddProvider(BuildNonRoleProfileProvider(db, profile, profile_name));
+	}
+
+	//! The provider for a profile's own (non-role) credential source
+	std::shared_ptr<Aws::Auth::AWSCredentialsProvider>
+	BuildNonRoleProfileProvider(DatabaseInstance &db, const Aws::Config::Profile &profile, const string &profile_name) {
 		// SSO resolves before static keys, matching the AWS CLI's resolution order.
 		if (ProfileUsesSso(profile)) {
 			DUCKDB_LOG_DEBUG(db, "aws.CredentialChain: profile '%s' resolves via sso (%s set)", profile_name,
 			                 profile.IsSsoSessionSet() ? "sso_session" : "sso_start_url");
-			AddSsoProvider(profile_name);
-			return;
+			return BuildSsoProvider(profile_name);
 		}
 		// Static keys in the shared credentials file outrank credential_process; keys that live only
 		// in the config file rank below it. Same order as the AWS CLI.
@@ -513,36 +564,36 @@ public:
 		if (credentials_file_keys) {
 			DUCKDB_LOG_DEBUG(db, "aws.CredentialChain: profile '%s' resolves via static keys (credentials file)",
 			                 profile_name);
-			AddProvider(std::make_shared<Aws::Auth::ProfileConfigFileAWSCredentialsProvider>(profile_name.c_str()));
-			return;
+			return std::make_shared<Aws::Auth::ProfileConfigFileAWSCredentialsProvider>(profile_name.c_str());
 		}
 		if (!profile.GetCredentialProcess().empty()) {
 			DUCKDB_LOG_DEBUG(db, "aws.CredentialChain: profile '%s' resolves via credential_process", profile_name);
-			AddProvider(std::make_shared<Aws::Auth::ProcessCredentialsProvider>(profile_name.c_str()));
-			return;
+			return std::make_shared<Aws::Auth::ProcessCredentialsProvider>(profile_name.c_str());
 		}
 		if (!profile.GetCredentials().IsEmpty()) {
 			// Keys defined only in the config file: the SDK's profile provider reads the credentials
 			// file alone and would miss them.
 			DUCKDB_LOG_DEBUG(db, "aws.CredentialChain: profile '%s' resolves via static keys (config file)",
 			                 profile_name);
-			AddProvider(std::make_shared<Aws::Auth::SimpleAWSCredentialsProvider>(profile.GetCredentials()));
-			return;
+			return std::make_shared<Aws::Auth::SimpleAWSCredentialsProvider>(profile.GetCredentials());
 		}
 		DUCKDB_LOG_DEBUG(db, "aws.CredentialChain: profile '%s' defines no credential source", profile_name);
-		AddProvider(std::make_shared<Aws::Auth::ProfileConfigFileAWSCredentialsProvider>(profile_name.c_str()));
+		return std::make_shared<Aws::Auth::ProfileConfigFileAWSCredentialsProvider>(profile_name.c_str());
 	}
 
 	void AddSsoProvider(const string &profile_name) {
+		AddProvider(BuildSsoProvider(profile_name));
+	}
+
+	std::shared_ptr<Aws::Auth::AWSCredentialsProvider> BuildSsoProvider(const string &profile_name) {
 		// The SSO portal HTTPS call needs the detected CA path and app id too
 		auto sso_config = Aws::MakeShared<Aws::Client::ClientConfiguration>("DuckDBAwsSSO", BuildClientConfigWithCa());
 		if (profile_name.empty()) {
-			AddProvider(std::make_shared<Aws::Auth::SSOCredentialsProvider>(Aws::String(), sso_config));
 			sso_profile_hint = Aws::Auth::GetConfigProfileName().c_str();
-		} else {
-			AddProvider(std::make_shared<Aws::Auth::SSOCredentialsProvider>(profile_name.c_str(), sso_config));
-			sso_profile_hint = profile_name;
+			return std::make_shared<Aws::Auth::SSOCredentialsProvider>(Aws::String(), sso_config);
 		}
+		sso_profile_hint = profile_name;
+		return std::make_shared<Aws::Auth::SSOCredentialsProvider>(profile_name.c_str(), sso_config);
 	}
 
 	//! Actionable context appended to the Secret Validation Failure message when this chain
@@ -562,8 +613,25 @@ public:
 		return help;
 	}
 
-	void AddSTSProvider(const Aws::Config::Profile &profile, const string &session_name_param = "",
-	                    const int duration_seconds_param = 0) {
+	void AddSTSProvider(DatabaseInstance &db, const Aws::Config::Profile &profile,
+	                    const string &session_name_param = "", const int duration_seconds_param = 0) {
+		vector<string> resolution_path;
+		if (!profile.GetName().empty()) {
+			// Seed with the role profile itself, so `source_profile = <itself>` (the CLI-accepted
+			// form where one profile carries both the role and the keys) resolves to its own
+			// credentials instead of recursing.
+			resolution_path.push_back(profile.GetName());
+		}
+		auto provider = BuildSTSProvider(db, profile, session_name_param, duration_seconds_param, resolution_path);
+		sts_provider_hint = provider;
+		AddProvider(std::move(provider));
+	}
+
+	//! The AssumeRole provider for a role-carrying profile. `resolution_path` lists the role
+	//! profiles already being resolved on this chain, so source_profile cycles are detected.
+	std::shared_ptr<DuckDBSTSAssumeRoleCredentialsProvider>
+	BuildSTSProvider(DatabaseInstance &db, const Aws::Config::Profile &profile, const string &session_name_param,
+	                 const int duration_seconds_param, vector<string> &resolution_path) {
 		string assume_role_arn = profile.GetRoleArn();
 		string external_id = profile.GetExternalId();
 		// The SESSION_NAME secret parameter wins; otherwise the profile's role_session_name,
@@ -580,6 +648,27 @@ public:
 		if (duration_seconds == 0) {
 			duration_seconds = Aws::Auth::DEFAULT_CREDS_LOAD_FREQ_SECONDS;
 		}
+
+		// The credentials the AssumeRole call itself is signed with: from the profile's
+		// source_profile (resolved recursively, so sso -> role -> role chains work) or its
+		// credential_source. Without either, the SDK default chain signs, as before.
+		std::shared_ptr<Aws::Auth::AWSCredentialsProvider> base_provider;
+		string base_description;
+		string credential_source = profile.GetValue("credential_source");
+		string source_profile_name = profile.GetSourceProfile();
+		if (!credential_source.empty() && !source_profile_name.empty()) {
+			throw InvalidConfigurationException(
+			    "Profile '%s' sets both source_profile and credential_source; they are mutually exclusive",
+			    profile.GetName());
+		}
+		if (!credential_source.empty()) {
+			base_provider = BuildCredentialSourceProvider(db, profile.GetName(), credential_source);
+			base_description = "credential_source '" + credential_source + "'";
+		} else if (!source_profile_name.empty()) {
+			base_provider = BuildSourceProfileProvider(db, profile, source_profile_name, resolution_path);
+			base_description = "source profile '" + source_profile_name + "'";
+		}
+
 		Aws::Client::ClientConfiguration clientConfig = BuildClientConfigWithCa();
 		if (!profile.GetName().empty()) {
 			// Resolve the client's region the way the SDK resolves it for a named profile
@@ -592,11 +681,79 @@ public:
 		if (!endpoint.empty()) {
 			clientConfig.endpointOverride = endpoint;
 		}
-		auto sts_client = std::make_shared<Aws::STS::STSClient>(clientConfig);
-		auto provider = std::make_shared<DuckDBSTSAssumeRoleCredentialsProvider>(
-		    assume_role_arn, session_name, external_id, duration_seconds, std::move(sts_client));
-		sts_provider_hint = provider;
-		AddProvider(std::move(provider));
+		auto sts_client = base_provider ? std::make_shared<Aws::STS::STSClient>(base_provider, clientConfig)
+		                                : std::make_shared<Aws::STS::STSClient>(clientConfig);
+		return std::make_shared<DuckDBSTSAssumeRoleCredentialsProvider>(assume_role_arn, session_name, external_id,
+		                                                                duration_seconds, std::move(sts_client),
+		                                                                std::move(base_provider), base_description);
+	}
+
+	//! The provider for a role profile's source_profile, recursing through role-carrying sources
+	std::shared_ptr<Aws::Auth::AWSCredentialsProvider> BuildSourceProfileProvider(DatabaseInstance &db,
+	                                                                              const Aws::Config::Profile &profile,
+	                                                                              const string &source_profile_name,
+	                                                                              vector<string> &resolution_path) {
+		auto source_profile = GetAwsProfile(source_profile_name, true);
+		bool already_resolving =
+		    std::find(resolution_path.begin(), resolution_path.end(), source_profile_name) != resolution_path.end();
+		if (already_resolving || source_profile.GetRoleArn().empty()) {
+			// A source naming a profile on the current resolution path is only meaningful for that
+			// profile's own credentials (the CLI accepts the common self-referential form, where one
+			// profile carries both the role and the keys); a cycle without any is unresolvable.
+			if (already_resolving && !ProfileHasOwnCredentials(source_profile)) {
+				resolution_path.push_back(source_profile_name);
+				throw InvalidConfigurationException(
+				    "source_profile chain contains a cycle: %s; none of the profiles on it defines "
+				    "credentials of its own",
+				    StringUtil::Join(resolution_path, " -> "));
+			}
+			return BuildNonRoleProfileProvider(db, source_profile, source_profile_name);
+		}
+		// The source is itself a role profile: assume it first (sso -> role -> role chains)
+		resolution_path.push_back(source_profile_name);
+		DUCKDB_LOG_DEBUG(db, "aws.CredentialChain: profile '%s' assumes its role with source profile '%s'",
+		                 profile.GetName(), source_profile_name);
+		return BuildSTSProvider(db, source_profile, "", 0, resolution_path);
+	}
+
+	//! The provider a role profile's credential_source names: Environment, Ec2InstanceMetadata or
+	//! EcsContainer, as the CLI defines them. Anything else, or a source that cannot work here,
+	//! is refused loudly rather than silently falling back to the default chain.
+	std::shared_ptr<Aws::Auth::AWSCredentialsProvider>
+	BuildCredentialSourceProvider(DatabaseInstance &db, const string &profile_name, const string &credential_source) {
+		auto source = StringUtil::Lower(credential_source);
+		if (source == "environment") {
+			return std::make_shared<Aws::Auth::EnvironmentAWSCredentialsProvider>();
+		}
+		if (source == "ec2instancemetadata") {
+			if (AWS_DISABLE_IMDS) {
+				throw InvalidConfigurationException(
+				    "Profile '%s' sets credential_source = Ec2InstanceMetadata, which is not available under "
+				    "WebAssembly: the EC2 instance metadata service cannot be reached from a browser",
+				    profile_name);
+			}
+			return std::make_shared<Aws::Auth::InstanceProfileCredentialsProvider>();
+		}
+		if (source == "ecscontainer") {
+			using Aws::Auth::GeneralHTTPCredentialsProvider;
+			auto &os_util = OSUtil::Get(db);
+			auto container_provider = std::make_shared<GeneralHTTPCredentialsProvider>(
+			    os_util.GetEnv(GeneralHTTPCredentialsProvider::AWS_CONTAINER_CREDENTIALS_RELATIVE_URI),
+			    os_util.GetEnv(GeneralHTTPCredentialsProvider::AWS_CONTAINER_CREDENTIALS_FULL_URI),
+			    os_util.GetEnv(GeneralHTTPCredentialsProvider::AWS_CONTAINER_AUTHORIZATION_TOKEN),
+			    os_util.GetEnv(GeneralHTTPCredentialsProvider::AWS_CONTAINER_AUTHORIZATION_TOKEN_FILE));
+			if (!container_provider->IsValid()) {
+				throw InvalidConfigurationException(
+				    "Profile '%s' sets credential_source = EcsContainer, but no container credentials are "
+				    "available: AWS_CONTAINER_CREDENTIALS_RELATIVE_URI or AWS_CONTAINER_CREDENTIALS_FULL_URI "
+				    "must be set in the environment (ECS and EKS Pod Identity set these automatically)",
+				    profile_name);
+			}
+			return container_provider;
+		}
+		throw InvalidConfigurationException("Profile '%s' sets an unknown credential_source '%s': expected "
+		                                    "Environment, Ec2InstanceMetadata or EcsContainer",
+		                                    profile_name, credential_source);
 	}
 
 private:
@@ -715,7 +872,9 @@ unique_ptr<BaseSecret> CreateAWSSecretFromCredentialChain(ClientContext &context
 	string chain = TryGetStringParam(input, "chain");
 	string web_identity_token_file = TryGetStringParam(input, "web_identity_token_file");
 	string session_name = TryGetStringParam(input, "session_name");
+	string source_profile = TryGetStringParam(input, "source_profile");
 	string validation = StringUtil::Lower(TryGetStringParam(input, "validation"));
+	bool profile_is_explicit = input.options.find("profile") != input.options.end();
 
 	int duration_seconds = 0;
 	auto duration_entry = input.options.find("duration_seconds");
@@ -793,7 +952,7 @@ unique_ptr<BaseSecret> CreateAWSSecretFromCredentialChain(ClientContext &context
 	if (!chain.empty()) {
 		chain_provider = Aws::MakeShared<DuckDBCustomAWSCredentialsProviderChain>(
 		    "DuckDBCustomChain", *context.db, chain, require_credentials, profile, assume_role, external_id,
-		    web_identity_token_file, session_name, duration_seconds);
+		    web_identity_token_file, session_name, duration_seconds, source_profile, profile_is_explicit);
 		credentials = chain_provider->GetAWSCredentials();
 	} else {
 		if (input.options.find("profile") != input.options.end()) {
@@ -812,7 +971,7 @@ unique_ptr<BaseSecret> CreateAWSSecretFromCredentialChain(ClientContext &context
 		chain = "config";
 		chain_provider = Aws::MakeShared<DuckDBCustomAWSCredentialsProviderChain>(
 		    "DuckDBCustomChain", *context.db, chain, require_credentials, profile, assume_role, external_id, "",
-		    session_name, duration_seconds);
+		    session_name, duration_seconds, source_profile, profile_is_explicit);
 		credentials = chain_provider->GetAWSCredentials();
 	}
 
@@ -1037,6 +1196,8 @@ void CreateAwsSecretFunctions::Register(ExtensionLoader &loader) {
 		cred_chain_function.named_parameters["session_name"] = LogicalType::VARCHAR;
 		// AssumeRole session length; falls back to the profile's duration_seconds, then the STS default (900)
 		cred_chain_function.named_parameters["duration_seconds"] = LogicalType::BIGINT;
+		// The profile whose credentials sign the AssumeRole call, like a profile's source_profile key
+		cred_chain_function.named_parameters["source_profile"] = LogicalType::VARCHAR;
 
 		cred_chain_function.named_parameters["http_proxy"] = LogicalType::VARCHAR;
 		cred_chain_function.named_parameters["http_proxy_username"] = LogicalType::VARCHAR;

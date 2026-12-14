@@ -31,12 +31,56 @@ region = eu-west-1
 role_arn = arn:aws:iam::111111111111:role/StubRole
 source_profile = stub-base
 region = eu-west-1
+
+[profile stub-role-nested]
+role_arn = arn:aws:iam::111111111111:role/NestedRole
+source_profile = stub-role-plain
+role_session_name = nested-session
+region = eu-west-1
+
+[profile stub-sso-source]
+sso_start_url = https://sts-stub-test.awsapps.com/start
+sso_region = eu-west-1
+sso_account_id = 123456789012
+sso_role_name = StubSsoRole
+region = eu-west-1
+
+[profile stub-role-sso]
+role_arn = arn:aws:iam::111111111111:role/SsoSourcedRole
+source_profile = stub-sso-source
+role_session_name = sso-sourced-session
+region = eu-west-1
+
+[profile stub-cycle-a]
+role_arn = arn:aws:iam::111111111111:role/CycleA
+source_profile = stub-cycle-b
+region = eu-west-1
+
+[profile stub-cycle-b]
+role_arn = arn:aws:iam::111111111111:role/CycleB
+source_profile = stub-cycle-a
+region = eu-west-1
+
+[profile stub-cred-env]
+role_arn = arn:aws:iam::111111111111:role/EnvSourcedRole
+credential_source = Environment
+role_session_name = env-sourced-session
+region = eu-west-1
+
+[profile stub-cred-unknown]
+role_arn = arn:aws:iam::111111111111:role/UnknownSourcedRole
+credential_source = Banana
+region = eu-west-1
 EOF
 
 cat > "$STATE_DIR/aws_credentials" <<EOF
 [stub-base]
 aws_access_key_id = stub_base_key
 aws_secret_access_key = stub_base_secret
+
+[stub-base2]
+aws_access_key_id = stub_base2_key
+aws_secret_access_key = stub_base2_secret
 
 [default]
 aws_access_key_id = stub_default_key
