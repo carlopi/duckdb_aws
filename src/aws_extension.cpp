@@ -175,6 +175,10 @@ static void LoadInternal(ExtensionLoader &loader) {
 	               "Aws::InitAPI to the first code path that needs the SDK (docs/init_cost.md); the "
 	               "model-driven interpreter path must never trip it. Not part of the stable surface.",
 	               "SELECT aws_sdk_initialized()", "aws_sdk-test"));
+	// The SQL contract (docs/aws_sdk_sql_contract.md): the model-introspection functions a
+	// front end over aws_sdk_call consumes. Registered unconditionally - they are the public
+	// contract, not test support.
+	RegisterAwsSdkContractFunctions(loader);
 	profile.Stage("aws_sdk_call functions");
 #ifdef DUCKDB_AWS_SDK_CALL_TEST_FUNCTIONS
 	// The fixed test suites, compiled in only when the AWS_SDK_CALL_TEST_FUNCTIONS build

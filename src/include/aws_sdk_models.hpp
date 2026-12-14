@@ -94,9 +94,9 @@ struct AwsShape {
 	//! structure: the members, in alphabetical order (Aws::Map iteration order at parse time),
 	//! NOT model order — columns-mode output columns come out alphabetically too
 	vector<AwsMember> members;
-	//! structure (baked models only): indices into `members` in MODEL-file order, which is what
-	//! rest-xml request bodies must follow (xs:sequence). Empty for a raw botocore folder
-	//! (aws_sdk_models_source), where the alphabetical `members` order stands in.
+	//! structure: indices into `members` in MODEL-file order, which is what rest-xml request
+	//! bodies must follow (xs:sequence). Baked models carry it explicitly; for any other source
+	//! the parse records it from document order, so it is populated for every source.
 	vector<idx_t> xml_order;
 	//! structure: the member that is the HTTP payload ("" when the body is the whole structure)
 	string payload;

@@ -783,6 +783,17 @@ the operation up front - `dry_run` included - unless every one of them is implem
 options)` shows the endpoint a call would use; `aws_sdk_customizations()` lists the
 botocore-parity customizations applied on top of the models.
 
+The models are also queryable as data - the SQL contract a front end over `aws_sdk_call`
+(a CLI, a completion engine, a request linter) consumes, documented in
+[docs/aws_sdk_sql_contract.md](docs/aws_sdk_sql_contract.md): `aws_sdk_services()`,
+`aws_sdk_operations([service])`, `aws_sdk_shape(service, operation)`,
+`aws_sdk_shape_json(service, operation)` (the operation's input/output trees as one nested
+JSON document, members in model order), `aws_sdk_model_files(service)` /
+`aws_sdk_model_json(service)` (botocore-shaped model files a stock botocore or AWS CLI
+loads as a data directory), `aws_sdk_overlay(service, operation)` and
+`aws_sdk_contract_version()`. Everything answers offline from the configured models
+source, without the trait gate - a gated operation is still describable.
+
 The models come from [botocore](https://github.com/boto/botocore) (Apache-2.0; see
 [NOTICE](NOTICE)), stored compressed per service and decompressed lazily on first use.
 

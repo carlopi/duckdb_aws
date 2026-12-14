@@ -108,6 +108,19 @@ conformance-vectors:
 	    --duckdb "$(PROJ_DIR)build/release/duckdb" \
 	    --extension "$(PROJ_DIR)build/release/extension/aws/aws.duckdb_extension"
 
+# The SQL contract's model-export oracle (docs/aws_sdk_sql_contract.md): the files
+# aws_sdk_model_files() emits load in botocore and the AWS CLI via AWS_DATA_PATH, botocore
+# serializes identical requests from them, and the cli_name columns match xform_name -
+# over 20 protocol-diverse services. BOTOCORE_CHECKOUT must be the revision the baked
+# models came from (aws_sdk_models_version() prints it).
+.PHONY: conformance-model-export
+conformance-model-export:
+	python3 "$(PROJ_DIR)scripts/aws_sdk_call_conformance/run_model_export_oracle.py" \
+	    --data "$(BOTOCORE_CHECKOUT)/botocore/data" \
+	    --duckdb "$(PROJ_DIR)build/release/duckdb" \
+	    --extension "$(PROJ_DIR)build/release/extension/aws/aws.duckdb_extension" \
+	    --report "$(PROJ_DIR)build/conformance_model_export.md"
+
 # --baked: the DuckDB side resolves from the baked-in models (no models_path), which is
 # what ships; BOTOCORE_CHECKOUT must match the revision src/aws_sdk_models/aws_models/ was
 # generated from (aws_sdk_models_version() prints it), or diffs are model-revision skew.

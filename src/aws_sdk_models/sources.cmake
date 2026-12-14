@@ -31,7 +31,7 @@ set(AWS_SDK_MODELS_CORE_SOURCES_REL
 # Extension-only sources: the SQL function surface. These stay out of the consumer
 # library - they presume the aws extension (its secrets, settings and registrations)
 # around them.
-set(AWS_SDK_MODELS_EXTENSION_SOURCES_REL aws_sdk_call.cpp)
+set(AWS_SDK_MODELS_EXTENSION_SOURCES_REL aws_sdk_call.cpp aws_sdk_contract.cpp)
 
 # Test-function sources: the fixed suite/probe table functions (aws_sdk_call_api_tests,
 # aws_sdk_call_api_probe, aws_xml_tests). Compiled and registered only when the

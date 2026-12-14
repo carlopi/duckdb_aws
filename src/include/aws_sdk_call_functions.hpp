@@ -13,6 +13,12 @@ public:
 	static void Register(ExtensionLoader &loader);
 };
 
+//! The SQL contract for CLI- and Python-shaped faces over aws_sdk_call (defined in
+//! aws_sdk_contract.cpp): aws_sdk_services, aws_sdk_operations, aws_sdk_shape,
+//! aws_sdk_shape_json, aws_sdk_model_files, aws_sdk_model_json, aws_sdk_overlay and
+//! aws_sdk_contract_version. Documented in docs/aws_sdk_sql_contract.md.
+void RegisterAwsSdkContractFunctions(ExtensionLoader &loader);
+
 //! Registers aws_sdk_call_api_tests() and aws_sdk_call_api_probe(), the unit tests of the
 //! AwsSdkCall C++ API (defined in aws_sdk_reference.cpp).
 void RegisterAwsSdkCallApiTests(ExtensionLoader &loader);

@@ -1,0 +1,805 @@
+{
+ "version": "2.0",
+ "metadata": {
+  "apiVersion": "2024-01-01",
+  "endpointPrefix": "deepsvc",
+  "protocol": "rest-json",
+  "protocols": [
+   "rest-json"
+  ],
+  "serviceFullName": "Hostile model fixture: a non-cyclic 70-level shape chain (fans out 2^70 paths)",
+  "serviceId": "DeepSvc",
+  "signatureVersion": "v4",
+  "uid": "deepsvc-2024-01-01"
+ },
+ "operations": {
+  "GetDeepThing": {
+   "name": "GetDeepThing",
+   "http": {
+    "method": "GET",
+    "requestUri": "/deep-thing"
+   },
+   "input": {
+    "shape": "S1"
+   },
+   "output": {
+    "shape": "String"
+   }
+  }
+ },
+ "shapes": {
+  "S1": {
+   "type": "structure",
+   "members": {
+    "a": {
+     "shape": "S2"
+    },
+    "b": {
+     "shape": "S2"
+    }
+   }
+  },
+  "S2": {
+   "type": "structure",
+   "members": {
+    "a": {
+     "shape": "S3"
+    },
+    "b": {
+     "shape": "S3"
+    }
+   }
+  },
+  "S3": {
+   "type": "structure",
+   "members": {
+    "a": {
+     "shape": "S4"
+    },
+    "b": {
+     "shape": "S4"
+    }
+   }
+  },
+  "S4": {
+   "type": "structure",
+   "members": {
+    "a": {
+     "shape": "S5"
+    },
+    "b": {
+     "shape": "S5"
+    }
+   }
+  },
+  "S5": {
+   "type": "structure",
+   "members": {
+    "a": {
+     "shape": "S6"
+    },
+    "b": {
+     "shape": "S6"
+    }
+   }
+  },
+  "S6": {
+   "type": "structure",
+   "members": {
+    "a": {
+     "shape": "S7"
+    },
+    "b": {
+     "shape": "S7"
+    }
+   }
+  },
+  "S7": {
+   "type": "structure",
+   "members": {
+    "a": {
+     "shape": "S8"
+    },
+    "b": {
+     "shape": "S8"
+    }
+   }
+  },
+  "S8": {
+   "type": "structure",
+   "members": {
+    "a": {
+     "shape": "S9"
+    },
+    "b": {
+     "shape": "S9"
+    }
+   }
+  },
+  "S9": {
+   "type": "structure",
+   "members": {
+    "a": {
+     "shape": "S10"
+    },
+    "b": {
+     "shape": "S10"
+    }
+   }
+  },
+  "S10": {
+   "type": "structure",
+   "members": {
+    "a": {
+     "shape": "S11"
+    },
+    "b": {
+     "shape": "S11"
+    }
+   }
+  },
+  "S11": {
+   "type": "structure",
+   "members": {
+    "a": {
+     "shape": "S12"
+    },
+    "b": {
+     "shape": "S12"
+    }
+   }
+  },
+  "S12": {
+   "type": "structure",
+   "members": {
+    "a": {
+     "shape": "S13"
+    },
+    "b": {
+     "shape": "S13"
+    }
+   }
+  },
+  "S13": {
+   "type": "structure",
+   "members": {
+    "a": {
+     "shape": "S14"
+    },
+    "b": {
+     "shape": "S14"
+    }
+   }
+  },
+  "S14": {
+   "type": "structure",
+   "members": {
+    "a": {
+     "shape": "S15"
+    },
+    "b": {
+     "shape": "S15"
+    }
+   }
+  },
+  "S15": {
+   "type": "structure",
+   "members": {
+    "a": {
+     "shape": "S16"
+    },
+    "b": {
+     "shape": "S16"
+    }
+   }
+  },
+  "S16": {
+   "type": "structure",
+   "members": {
+    "a": {
+     "shape": "S17"
+    },
+    "b": {
+     "shape": "S17"
+    }
+   }
+  },
+  "S17": {
+   "type": "structure",
+   "members": {
+    "a": {
+     "shape": "S18"
+    },
+    "b": {
+     "shape": "S18"
+    }
+   }
+  },
+  "S18": {
+   "type": "structure",
+   "members": {
+    "a": {
+     "shape": "S19"
+    },
+    "b": {
+     "shape": "S19"
+    }
+   }
+  },
+  "S19": {
+   "type": "structure",
+   "members": {
+    "a": {
+     "shape": "S20"
+    },
+    "b": {
+     "shape": "S20"
+    }
+   }
+  },
+  "S20": {
+   "type": "structure",
+   "members": {
+    "a": {
+     "shape": "S21"
+    },
+    "b": {
+     "shape": "S21"
+    }
+   }
+  },
+  "S21": {
+   "type": "structure",
+   "members": {
+    "a": {
+     "shape": "S22"
+    },
+    "b": {
+     "shape": "S22"
+    }
+   }
+  },
+  "S22": {
+   "type": "structure",
+   "members": {
+    "a": {
+     "shape": "S23"
+    },
+    "b": {
+     "shape": "S23"
+    }
+   }
+  },
+  "S23": {
+   "type": "structure",
+   "members": {
+    "a": {
+     "shape": "S24"
+    },
+    "b": {
+     "shape": "S24"
+    }
+   }
+  },
+  "S24": {
+   "type": "structure",
+   "members": {
+    "a": {
+     "shape": "S25"
+    },
+    "b": {
+     "shape": "S25"
+    }
+   }
+  },
+  "S25": {
+   "type": "structure",
+   "members": {
+    "a": {
+     "shape": "S26"
+    },
+    "b": {
+     "shape": "S26"
+    }
+   }
+  },
+  "S26": {
+   "type": "structure",
+   "members": {
+    "a": {
+     "shape": "S27"
+    },
+    "b": {
+     "shape": "S27"
+    }
+   }
+  },
+  "S27": {
+   "type": "structure",
+   "members": {
+    "a": {
+     "shape": "S28"
+    },
+    "b": {
+     "shape": "S28"
+    }
+   }
+  },
+  "S28": {
+   "type": "structure",
+   "members": {
+    "a": {
+     "shape": "S29"
+    },
+    "b": {
+     "shape": "S29"
+    }
+   }
+  },
+  "S29": {
+   "type": "structure",
+   "members": {
+    "a": {
+     "shape": "S30"
+    },
+    "b": {
+     "shape": "S30"
+    }
+   }
+  },
+  "S30": {
+   "type": "structure",
+   "members": {
+    "a": {
+     "shape": "S31"
+    },
+    "b": {
+     "shape": "S31"
+    }
+   }
+  },
+  "S31": {
+   "type": "structure",
+   "members": {
+    "a": {
+     "shape": "S32"
+    },
+    "b": {
+     "shape": "S32"
+    }
+   }
+  },
+  "S32": {
+   "type": "structure",
+   "members": {
+    "a": {
+     "shape": "S33"
+    },
+    "b": {
+     "shape": "S33"
+    }
+   }
+  },
+  "S33": {
+   "type": "structure",
+   "members": {
+    "a": {
+     "shape": "S34"
+    },
+    "b": {
+     "shape": "S34"
+    }
+   }
+  },
+  "S34": {
+   "type": "structure",
+   "members": {
+    "a": {
+     "shape": "S35"
+    },
+    "b": {
+     "shape": "S35"
+    }
+   }
+  },
+  "S35": {
+   "type": "structure",
+   "members": {
+    "a": {
+     "shape": "S36"
+    },
+    "b": {
+     "shape": "S36"
+    }
+   }
+  },
+  "S36": {
+   "type": "structure",
+   "members": {
+    "a": {
+     "shape": "S37"
+    },
+    "b": {
+     "shape": "S37"
+    }
+   }
+  },
+  "S37": {
+   "type": "structure",
+   "members": {
+    "a": {
+     "shape": "S38"
+    },
+    "b": {
+     "shape": "S38"
+    }
+   }
+  },
+  "S38": {
+   "type": "structure",
+   "members": {
+    "a": {
+     "shape": "S39"
+    },
+    "b": {
+     "shape": "S39"
+    }
+   }
+  },
+  "S39": {
+   "type": "structure",
+   "members": {
+    "a": {
+     "shape": "S40"
+    },
+    "b": {
+     "shape": "S40"
+    }
+   }
+  },
+  "S40": {
+   "type": "structure",
+   "members": {
+    "a": {
+     "shape": "S41"
+    },
+    "b": {
+     "shape": "S41"
+    }
+   }
+  },
+  "S41": {
+   "type": "structure",
+   "members": {
+    "a": {
+     "shape": "S42"
+    },
+    "b": {
+     "shape": "S42"
+    }
+   }
+  },
+  "S42": {
+   "type": "structure",
+   "members": {
+    "a": {
+     "shape": "S43"
+    },
+    "b": {
+     "shape": "S43"
+    }
+   }
+  },
+  "S43": {
+   "type": "structure",
+   "members": {
+    "a": {
+     "shape": "S44"
+    },
+    "b": {
+     "shape": "S44"
+    }
+   }
+  },
+  "S44": {
+   "type": "structure",
+   "members": {
+    "a": {
+     "shape": "S45"
+    },
+    "b": {
+     "shape": "S45"
+    }
+   }
+  },
+  "S45": {
+   "type": "structure",
+   "members": {
+    "a": {
+     "shape": "S46"
+    },
+    "b": {
+     "shape": "S46"
+    }
+   }
+  },
+  "S46": {
+   "type": "structure",
+   "members": {
+    "a": {
+     "shape": "S47"
+    },
+    "b": {
+     "shape": "S47"
+    }
+   }
+  },
+  "S47": {
+   "type": "structure",
+   "members": {
+    "a": {
+     "shape": "S48"
+    },
+    "b": {
+     "shape": "S48"
+    }
+   }
+  },
+  "S48": {
+   "type": "structure",
+   "members": {
+    "a": {
+     "shape": "S49"
+    },
+    "b": {
+     "shape": "S49"
+    }
+   }
+  },
+  "S49": {
+   "type": "structure",
+   "members": {
+    "a": {
+     "shape": "S50"
+    },
+    "b": {
+     "shape": "S50"
+    }
+   }
+  },
+  "S50": {
+   "type": "structure",
+   "members": {
+    "a": {
+     "shape": "S51"
+    },
+    "b": {
+     "shape": "S51"
+    }
+   }
+  },
+  "S51": {
+   "type": "structure",
+   "members": {
+    "a": {
+     "shape": "S52"
+    },
+    "b": {
+     "shape": "S52"
+    }
+   }
+  },
+  "S52": {
+   "type": "structure",
+   "members": {
+    "a": {
+     "shape": "S53"
+    },
+    "b": {
+     "shape": "S53"
+    }
+   }
+  },
+  "S53": {
+   "type": "structure",
+   "members": {
+    "a": {
+     "shape": "S54"
+    },
+    "b": {
+     "shape": "S54"
+    }
+   }
+  },
+  "S54": {
+   "type": "structure",
+   "members": {
+    "a": {
+     "shape": "S55"
+    },
+    "b": {
+     "shape": "S55"
+    }
+   }
+  },
+  "S55": {
+   "type": "structure",
+   "members": {
+    "a": {
+     "shape": "S56"
+    },
+    "b": {
+     "shape": "S56"
+    }
+   }
+  },
+  "S56": {
+   "type": "structure",
+   "members": {
+    "a": {
+     "shape": "S57"
+    },
+    "b": {
+     "shape": "S57"
+    }
+   }
+  },
+  "S57": {
+   "type": "structure",
+   "members": {
+    "a": {
+     "shape": "S58"
+    },
+    "b": {
+     "shape": "S58"
+    }
+   }
+  },
+  "S58": {
+   "type": "structure",
+   "members": {
+    "a": {
+     "shape": "S59"
+    },
+    "b": {
+     "shape": "S59"
+    }
+   }
+  },
+  "S59": {
+   "type": "structure",
+   "members": {
+    "a": {
+     "shape": "S60"
+    },
+    "b": {
+     "shape": "S60"
+    }
+   }
+  },
+  "S60": {
+   "type": "structure",
+   "members": {
+    "a": {
+     "shape": "S61"
+    },
+    "b": {
+     "shape": "S61"
+    }
+   }
+  },
+  "S61": {
+   "type": "structure",
+   "members": {
+    "a": {
+     "shape": "S62"
+    },
+    "b": {
+     "shape": "S62"
+    }
+   }
+  },
+  "S62": {
+   "type": "structure",
+   "members": {
+    "a": {
+     "shape": "S63"
+    },
+    "b": {
+     "shape": "S63"
+    }
+   }
+  },
+  "S63": {
+   "type": "structure",
+   "members": {
+    "a": {
+     "shape": "S64"
+    },
+    "b": {
+     "shape": "S64"
+    }
+   }
+  },
+  "S64": {
+   "type": "structure",
+   "members": {
+    "a": {
+     "shape": "S65"
+    },
+    "b": {
+     "shape": "S65"
+    }
+   }
+  },
+  "S65": {
+   "type": "structure",
+   "members": {
+    "a": {
+     "shape": "S66"
+    },
+    "b": {
+     "shape": "S66"
+    }
+   }
+  },
+  "S66": {
+   "type": "structure",
+   "members": {
+    "a": {
+     "shape": "S67"
+    },
+    "b": {
+     "shape": "S67"
+    }
+   }
+  },
+  "S67": {
+   "type": "structure",
+   "members": {
+    "a": {
+     "shape": "S68"
+    },
+    "b": {
+     "shape": "S68"
+    }
+   }
+  },
+  "S68": {
+   "type": "structure",
+   "members": {
+    "a": {
+     "shape": "S69"
+    },
+    "b": {
+     "shape": "S69"
+    }
+   }
+  },
+  "S69": {
+   "type": "structure",
+   "members": {
+    "a": {
+     "shape": "S70"
+    },
+    "b": {
+     "shape": "S70"
+    }
+   }
+  },
+  "S70": {
+   "type": "structure",
+   "members": {
+    "a": {
+     "shape": "String"
+    },
+    "b": {
+     "shape": "String"
+    }
+   }
+  },
+  "String": {
+   "type": "string"
+  }
+ }
+}

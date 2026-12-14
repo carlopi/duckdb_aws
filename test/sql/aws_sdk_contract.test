@@ -1,0 +1,514 @@
+# name: test/sql/aws_sdk_contract.test
+# description: The SQL contract for CLI- and Python-shaped faces (docs/aws_sdk_sql_contract.md):
+# group: [sql]
+
+#              aws_sdk_operations, aws_sdk_shape(_json), aws_sdk_model_files/aws_sdk_model_json,
+#              aws_sdk_overlay, aws_sdk_contract_version. Everything here answers from the baked
+#              models - offline by construction. The verbatim pins double as the KEY-STABILITY
+#              guard: service ids, operation names, member paths and column sets are the contract,
+#              and a diff of this file between two releases is a diff of the contract. Rows that
+#              move on a botocore bump (model content) are updated in the bump commit, like
+#              aws_sdk_models_version.test; a change to COLUMNS or path syntax instead requires an
+#              aws_sdk_contract_version() bump. Byte parity of the exported files with botocore
+#              and the AWS CLI is proven by run_model_export_oracle.py (make conformance-model-export).
+
+require no_extension_autoloading "EXPECTED: the contract functions are not in the autoload table"
+
+require aws
+
+require json
+
+# This test is offline by construction; never skip on an HTTP-looking error message.
+set ignore_error_messages __never_matched__
+
+#===----------------------------------------------------------------------===#
+# aws_sdk_contract_version
+#===----------------------------------------------------------------------===#
+
+query I
+SELECT aws_sdk_contract_version();
+----
+2
+
+#===----------------------------------------------------------------------===#
+# aws_sdk_operations: the column set is the contract
+#===----------------------------------------------------------------------===#
+
+query II
+SELECT column_name, column_type FROM (DESCRIBE SELECT * FROM aws_sdk_operations('sts') LIMIT 0);
+----
+operation	VARCHAR
+cli_name	VARCHAR
+http_method	VARCHAR
+request_uri	VARCHAR
+protocol	VARCHAR
+input_shape	VARCHAR
+output_shape	VARCHAR
+paginator	VARCHAR
+waiters	VARCHAR[]
+streaming_input	BOOLEAN
+streaming_output	BOOLEAN
+event_stream_input	BOOLEAN
+event_stream_output	BOOLEAN
+deprecated	BOOLEAN
+
+query IIIIIII
+SELECT operation, cli_name, http_method, request_uri, protocol, input_shape, output_shape
+FROM aws_sdk_operations('sts') WHERE operation IN ('AssumeRole', 'GetCallerIdentity') ORDER BY operation;
+----
+AssumeRole	assume-role	POST	/	query	AssumeRoleRequest	AssumeRoleResponse
+GetCallerIdentity	get-caller-identity	POST	/	query	GetCallerIdentityRequest	GetCallerIdentityResponse
+
+# Streaming/event-stream flags, waiters and the paginator column, on s3's well-known shapes.
+query IIIIIII
+SELECT operation, paginator, waiters, streaming_input, streaming_output, event_stream_output, deprecated
+FROM aws_sdk_operations('s3')
+WHERE operation IN ('PutObject', 'GetObject', 'ListObjectsV2', 'SelectObjectContent', 'HeadBucket')
+ORDER BY operation;
+----
+GetObject	none	[]	false	true	false	false
+HeadBucket	none	[BucketExists, BucketNotExists]	false	false	false	false
+ListObjectsV2	modelled	[]	false	false	false	false
+PutObject	none	[]	true	false	false	false
+SelectObjectContent	none	[]	false	false	true	false
+
+# The convention paginator (no paginators-1 entry, token convention holds) reports itself
+# as 'convention' - the same fallback aws_sdk_call paginates with.
+query II
+SELECT operation, paginator FROM aws_sdk_operations('athena') WHERE operation = 'ListWorkGroups';
+----
+ListWorkGroups	convention
+
+# deprecated comes from the model's own flag.
+query II
+SELECT operation, deprecated FROM aws_sdk_operations('lambda') WHERE operation = 'InvokeAsync';
+----
+InvokeAsync	true
+
+# cli_name mirrors botocore's xform_name exactly, including its pre-seeded special cases:
+# the plain algorithm would emit list-hi-ts-for-qualification-type here.
+query I
+SELECT cli_name FROM aws_sdk_operations('mturk') WHERE operation = 'ListHITsForQualificationType';
+----
+list-hits-for-qualification-type
+
+# The round trip is the contract: every cli_name the functions emit is accepted back by
+# every operation-taking function - the special-cased names included (this one used to be
+# rejected with a did-you-mean of the legacy spelling).
+query I
+SELECT count(DISTINCT direction) FROM aws_sdk_shape('mturk', 'list-hits-for-qualification-type');
+----
+2
+
+# ... and the trailing-acronym rule (the legacy matcher split this as -ur-ls).
+query I
+SELECT count(*) > 0 FROM aws_sdk_shape('cognito-idp', 'list-client-metadata-urls');
+----
+true
+
+# The legacy kebab spelling - the only accepted form before cli_name existed - stays
+# accepted as an alias, lookup-only (nothing emits it).
+query I
+SELECT count(DISTINCT direction) FROM aws_sdk_shape('mturk', 'list-hi-ts-for-qualification-type');
+----
+2
+
+# The did-you-mean candidates are cli_names.
+statement error
+FROM aws_sdk_shape('mturk', 'list-hits-for-qualification');
+----
+list-hits-for-qualification-type
+
+#===----------------------------------------------------------------------===#
+# aws_sdk_operations(): the no-argument catalog sweep
+#===----------------------------------------------------------------------===#
+
+# Same columns with a leading service column.
+query II
+SELECT column_name, column_type FROM (DESCRIBE SELECT * FROM aws_sdk_operations() LIMIT 0) LIMIT 3;
+----
+service	VARCHAR
+operation	VARCHAR
+cli_name	VARCHAR
+
+# One service's slice of the sweep is exactly the single-service rows.
+query I
+SELECT (SELECT count(*) FROM aws_sdk_operations() WHERE service = 'sts') =
+       (SELECT count(*) FROM aws_sdk_operations('sts'));
+----
+true
+
+# The sweep covers every baked service (the count this build carries).
+query I
+SELECT count(DISTINCT service) = (SELECT (aws_sdk_models_version()).service_count) FROM aws_sdk_operations();
+----
+true
+
+# The service argument accepts botocore's service aliases, and errors name candidates.
+query I
+SELECT count(*) > 0 FROM aws_sdk_operations('runtime.sagemaker');
+----
+true
+
+statement error
+FROM aws_sdk_operations('no-such-service');
+----
+unknown AWS service
+
+#===----------------------------------------------------------------------===#
+# aws_sdk_services: the service lister
+#===----------------------------------------------------------------------===#
+
+# The columns, verbatim (the key-stability pin).
+query II
+SELECT column_name, column_type FROM (DESCRIBE SELECT * FROM aws_sdk_services() LIMIT 0);
+----
+service	VARCHAR
+api_version	VARCHAR
+protocol	VARCHAR
+operation_count	BIGINT
+source	VARCHAR
+
+# One row per baked service, sorted, source 'baked'; a known service's row verbatim.
+query IIIII
+SELECT * FROM aws_sdk_services() WHERE service = 'sts';
+----
+sts	2011-06-15	query	15	baked
+
+# The listing covers exactly the baked catalog of this build, in order.
+query III
+SELECT count(*) = (SELECT (aws_sdk_models_version()).service_count),
+       bool_and(source = 'baked'),
+       list(service) = list(service ORDER BY service)
+FROM aws_sdk_services();
+----
+true	true	true
+
+# Its operation counts agree with the operations sweep.
+query I
+SELECT count(*) FROM aws_sdk_services() s
+WHERE s.operation_count != (SELECT count(*) FROM aws_sdk_operations() o WHERE o.service = s.service);
+----
+0
+
+# It is documented.
+query I
+SELECT count(*) > 0 FROM duckdb_functions()
+WHERE function_name = 'aws_sdk_services' AND description LIKE '%aws_sdk_call%';
+----
+true
+
+# A folder source is the whole model set (SET aws_sdk_models_source semantics): the listing
+# covers the folder's services ONLY - no baked rows ride along. And discovery degrades, it
+# does not fail: one malformed service-2.json lists its service with NULL
+# protocol/operation_count instead of erroring the whole listing (aws_sdk_call on that
+# service still errors, naming the file).
+query IIIII
+SELECT * FROM aws_sdk_services(models_source := 'test/data/aws_models_malformed');
+----
+brokensvc	2020-01-01	NULL	NULL	folder
+
+#===----------------------------------------------------------------------===#
+# aws_sdk_shape: the full trees, verbatim (the key-stability pin)
+#===----------------------------------------------------------------------===#
+
+query II
+SELECT column_name, column_type FROM (DESCRIBE SELECT * FROM aws_sdk_shape('sts', 'assume-role') LIMIT 0);
+----
+direction	VARCHAR
+path	VARCHAR
+member	VARCHAR
+cli_name	VARCHAR
+shape	VARCHAR
+type	VARCHAR
+required	BOOLEAN
+enum_values	VARCHAR[]
+pattern	VARCHAR
+min	VARCHAR
+max	VARCHAR
+location	VARCHAR
+streaming	BOOLEAN
+recursive	BOOLEAN
+doc_pointer	VARCHAR
+
+# One full operation, both trees, every column: the paths, CLI names, constraints and doc
+# pointers are the stable keys two releases diff. Root rows carry the shape name, path ''.
+query IIIIIIIIII
+SELECT direction, path, member, cli_name, shape, type, required, location, min, max
+FROM aws_sdk_shape('sts', 'get-federation-token') ORDER BY direction, path;
+----
+input	(empty)	NULL	NULL	GetFederationTokenRequest	structure	false	NULL	NULL	NULL
+input	DurationSeconds	DurationSeconds	duration-seconds	durationSecondsType	integer	false	body	900	129600
+input	MinimumSessionTokenSize	MinimumSessionTokenSize	minimum-session-token-size	minimumSessionTokenSizeType	integer	false	body	0	4096
+input	Name	Name	name	userNameType	string	true	body	2	32
+input	Policy	Policy	policy	sessionPolicyDocumentType	string	false	body	1	2048
+input	PolicyArns	PolicyArns	policy-arns	policyDescriptorListType	list	false	body	NULL	NULL
+input	PolicyArns[]	NULL	NULL	PolicyDescriptorType	structure	false	NULL	NULL	NULL
+input	PolicyArns[].arn	arn	arn	arnType	string	false	body	20	2048
+input	Tags	Tags	tags	tagListType	list	false	body	NULL	50
+input	Tags[]	NULL	NULL	Tag	structure	false	NULL	NULL	NULL
+input	Tags[].Key	Key	key	tagKeyType	string	true	body	1	128
+input	Tags[].Value	Value	value	tagValueType	string	true	body	0	256
+output	(empty)	NULL	NULL	GetFederationTokenResponse	structure	false	NULL	NULL	NULL
+output	Credentials	Credentials	credentials	Credentials	structure	false	body	NULL	NULL
+output	Credentials.AccessKeyId	AccessKeyId	access-key-id	accessKeyIdType	string	true	body	16	128
+output	Credentials.Expiration	Expiration	expiration	dateType	timestamp	true	body	NULL	NULL
+output	Credentials.SecretAccessKey	SecretAccessKey	secret-access-key	accessKeySecretType	string	true	body	NULL	NULL
+output	Credentials.SessionToken	SessionToken	session-token	tokenType	string	true	body	NULL	NULL
+output	FederatedUser	FederatedUser	federated-user	FederatedUser	structure	false	body	NULL	NULL
+output	FederatedUser.Arn	Arn	arn	arnType	string	true	body	20	2048
+output	FederatedUser.FederatedUserId	FederatedUserId	federated-user-id	federatedIdType	string	true	body	2	193
+output	PackedPolicySize	PackedPolicySize	packed-policy-size	nonNegativeIntegerType	integer	false	body	0	NULL
+output	SessionTokenSize	SessionTokenSize	session-token-size	sessionTokenSizeType	integer	false	body	0	NULL
+output	SessionTokenUtilization	SessionTokenUtilization	session-token-utilization	sessionTokenUtilizationType	integer	false	body	0	NULL
+
+# The operation resolves by its model name too, to the same rows.
+query I
+SELECT (SELECT count(*) FROM aws_sdk_shape('sts', 'GetFederationToken'))
+     = (SELECT count(*) FROM aws_sdk_shape('sts', 'get-federation-token'));
+----
+true
+
+# Map traversal: '{key}' / '{value}' pseudo-members; a member whose target shape is an
+# ancestor on the path is marked recursive and not descended (dynamodb AttributeValue).
+query IIIII
+SELECT path, member, shape, type, recursive FROM aws_sdk_shape('dynamodb', 'put-item')
+WHERE path IN ('Item{key}', 'Item{value}', 'Item{value}.L[]') ORDER BY path;
+----
+Item{key}	NULL	AttributeName	string	false
+Item{value}	NULL	AttributeValue	structure	false
+Item{value}.L[]	NULL	AttributeValue	structure	true
+
+# Locations: uri labels, query string, headers and the streaming payload member.
+query IIII
+SELECT path, location, streaming, required FROM aws_sdk_shape('s3', 'put-object')
+WHERE path IN ('Bucket', 'Key', 'Body', 'ContentType') ORDER BY path;
+----
+Body	payload	true	false
+Bucket	uri	false	true
+ContentType	header	false	false
+Key	uri	false	true
+
+# Enum values and the trailing-acronym CLI name (xform_name's special case: never tape-ar-ns).
+query II
+SELECT member, cli_name FROM aws_sdk_shape('storagegateway', 'describe-tapes') WHERE member = 'TapeARNs';
+----
+TapeARNs	tape-arns
+
+query I
+SELECT enum_values[1:2] FROM aws_sdk_shape('ec2', 'describe-instances')
+WHERE path = 'Reservations[].Instances[].Architecture';
+----
+[i386, x86_64]
+
+statement error
+FROM aws_sdk_shape('sts', 'no-such-operation');
+----
+unknown operation
+
+# A hostile folder-source model: a NON-cyclic shape chain (every level a new shape, two
+# members each) evades the recursion stop and would fan out 2^70 paths. The walk refuses
+# past 64 levels, naming the shape, instead of expanding unboundedly. The deepest real
+# baked tree is 22 levels, so no genuine model can hit the cap.
+statement error
+FROM aws_sdk_shape('deepsvc', 'get-deep-thing', models_source := 'test/data/aws_models_invalid');
+----
+nests deeper than 64 levels
+
+# The nested document on the SAME model stays answerable: its depth cap truncates the
+# document instead of erroring (`truncated: true` below depth 8).
+query I
+SELECT json_extract(aws_sdk_shape_json('deepsvc', 'get-deep-thing',
+                                       'test/data/aws_models_invalid')::JSON,
+       '$.input.members.a.members.a.members.a.members.a.members.a.members.a.members.a.members.a.members.a.truncated')::BOOLEAN;
+----
+true
+
+#===----------------------------------------------------------------------===#
+# aws_sdk_shape_json: the nested document form (contract v2)
+#===----------------------------------------------------------------------===#
+
+query IIIIIII
+SELECT j->>'service', j->>'operation', j->>'cli_name', (j->'contract_version')::INT,
+       j->>'protocol', j->>'http_method', j->>'request_uri'
+FROM (SELECT aws_sdk_shape_json('sts', 'get-federation-token')::JSON AS j);
+----
+sts	GetFederationToken	get-federation-token	2	query	POST	/
+
+# A structure's `members` is an ordered OBJECT in MODEL-file member order (what the CLI's
+# argument table and its awscli-parity output re-ordering follow), NOT the cache's
+# alphabetical order - alphabetical would start with DurationSeconds.
+query I
+SELECT json_keys(j->'input'->'members')::VARCHAR
+FROM (SELECT aws_sdk_shape_json('sts', 'get-federation-token')::JSON AS j);
+----
+[Name, Policy, PolicyArns, DurationSeconds, Tags, MinimumSessionTokenSize]
+
+# Member entries carry required/location/payload/streaming; nested shapes carry their own
+# node under members/member/key/value. s3 put-object has all the location kinds.
+query IIII
+SELECT j->'input'->'members'->'Bucket'->>'location',
+       (j->'input'->'members'->'Bucket'->'required')::BOOLEAN,
+       (j->'input'->'members'->'Body'->'payload')::BOOLEAN,
+       j->'input'->'members'->'Body'->>'type'
+FROM (SELECT aws_sdk_shape_json('s3', 'put-object')::JSON AS j);
+----
+uri	true	true	blob
+
+# A list element nests under 'member'; enums sit under 'enum' at the shape node.
+query II
+SELECT j->'input'->'members'->'Tags'->>'type',
+       j->'input'->'members'->'Tags'->'member'->'members'->'Key'->>'type'
+FROM (SELECT aws_sdk_shape_json('sts', 'assume-role')::JSON AS j);
+----
+list	string
+
+query I
+SELECT (json_extract(aws_sdk_shape_json('s3', 'put-object')::JSON,
+        '$.input.members.StorageClass.enum[0]'))::VARCHAR;
+----
+"STANDARD"
+
+# Recursive shapes stop with 'recursive: true' where the target is an ancestor on the
+# path (dynamodb's AttributeValue: L is a list of AttributeValue).
+query I
+SELECT json_extract(aws_sdk_shape_json('dynamodb', 'put-item')::JSON,
+       '$.input.members.Item.value.members.L.member.recursive')::BOOLEAN;
+----
+true
+
+# A modelled, supported paginator rides along; the convention fallback does not (the
+# engine still auto-paginates it - aws_sdk_operations reports 'convention' there).
+query IIII
+SELECT j->'paginator'->>'input_token', j->'paginator'->>'output_token',
+       j->'paginator'->>'limit_key', j->'paginator'->>'result_keys'
+FROM (SELECT aws_sdk_shape_json('s3', 'list-objects-v2')::JSON AS j);
+----
+ContinuationToken	NextContinuationToken	MaxKeys	["Contents","CommonPrefixes"]
+
+query I
+SELECT json_extract(aws_sdk_shape_json('athena', 'list-work-groups')::JSON, '$.paginator') IS NULL;
+----
+true
+
+# The contract is GATE-FREE: a trait-gated operation (HTTP PATCH here) is still
+# describable - the gate belongs to aws_sdk_call, which keeps refusing it.
+query I
+SELECT j->>'http_method' FROM (SELECT aws_sdk_shape_json('agent-registry-control', 'update-registry')::JSON AS j);
+----
+PATCH
+
+statement error
+FROM aws_sdk_call('agent-registry-control update-registry', inputs := {registryId: 'r'}, options := {dry_run: true});
+----
+uses model trait 'op:http.method:PATCH' which aws_sdk_call does not implement yet
+
+#===----------------------------------------------------------------------===#
+# aws_sdk_model_files / aws_sdk_model_json: botocore-shaped files
+#===----------------------------------------------------------------------===#
+
+# file_name is the AWS_DATA_PATH-relative path; a service without waiters has no row for it.
+query I
+SELECT file_name FROM aws_sdk_model_files('sts');
+----
+sts/2011-06-15/service-2.json
+sts/2011-06-15/paginators-1.json
+sts/2011-06-15/endpoint-rule-set-1.json
+
+query I
+SELECT file_name FROM aws_sdk_model_files('s3');
+----
+s3/2006-03-01/service-2.json
+s3/2006-03-01/paginators-1.json
+s3/2006-03-01/waiters-2.json
+s3/2006-03-01/endpoint-rule-set-1.json
+
+# Every emitted file is valid JSON; the service file is structural only: no documentation
+# under its shapes, and the bake's internal memberOrder key is removed. (The one deliberate
+# exception is clientContextParams, kept verbatim because botocore requires each entry's
+# documentation to build a client - s3 has them, the shapes stay clean.)
+query II
+SELECT bool_and(json_valid(content)), count(*) FROM aws_sdk_model_files('s3');
+----
+true	4
+
+query III
+SELECT content LIKE '%memberOrder%',
+       json_extract(content, '$.shapes.PutObjectRequest.members.Bucket.documentation') IS NOT NULL,
+       json_extract(content, '$.metadata.apiVersion') = '"2006-03-01"'
+FROM aws_sdk_model_files('s3') WHERE file_name LIKE '%service-2.json';
+----
+false	false	true
+
+# aws_sdk_model_json is exactly the service-2.json row.
+query I
+SELECT aws_sdk_model_json('sts')
+     = (SELECT content FROM aws_sdk_model_files('sts') WHERE file_name LIKE '%service-2.json');
+----
+true
+
+# The waiters file round-trips the waiter names aws_sdk_operations reports.
+query I
+SELECT json_extract(content, '$.waiters.BucketExists.operation')
+FROM aws_sdk_model_files('s3') WHERE file_name LIKE '%waiters-2.json';
+----
+"HeadBucket"
+
+# A folder source is the ONLY model source, exactly like aws_sdk_call's resolution: a
+# service the folder does not contain is unknown even when a baked model of it exists ...
+statement error
+FROM aws_sdk_operations('sts', models_source := 'test/data/aws_models_malformed');
+----
+unknown AWS service
+
+# ... and a folder that does not exist is refused at the source, not silently ignored.
+statement error
+FROM aws_sdk_operations('sts', models_source := '/nonexistent/for/this/test');
+----
+is not an existing folder
+
+#===----------------------------------------------------------------------===#
+# aws_sdk_overlay: the customization rules that apply to one operation
+#===----------------------------------------------------------------------===#
+
+query II
+SELECT column_name, column_type FROM (DESCRIBE SELECT * FROM aws_sdk_overlay('s3', 'put-object') LIMIT 0);
+----
+phase	VARCHAR
+kind	VARCHAR
+handler	VARCHAR
+scope	VARCHAR
+implemented	BOOLEAN
+detail	VARCHAR
+
+query IIIIII
+SELECT phase, kind, handler, scope, implemented, detail FROM aws_sdk_overlay('s3', 'put-object');
+----
+model	strip_uri_label	remove_bucket_from_url_paths_from_model	*	true	{"label":"Bucket","when":"ruleset_present"}
+request	recursion_detection_header	add_recursion_detection_header	*	true	NULL
+input	sse_md5	sse_md5	PutObject	true	{"member_prefix":"SSECustomer"}
+input	validate	validate_bucket_name	*	true	{"member":"Bucket","check":"bucket_name"}
+input	validate	validate_ascii_metadata	PutObject	true	{"member":"Metadata","check":"ascii_metadata"}
+response	lenient_timestamp_header	handle_expires_header	*	true	{"location_name":"Expires"}
+response	handle_200_error	_handle_200_error	*	true	NULL
+retry	region_redirect	S3RegionRedirectorv2	*	true	{"redirect_status":301,"redirect_region_header":"x-amz-bucket-region"}
+
+# An operation no service-specific rule names gets only the '*'-service rules.
+query III
+SELECT phase, kind, scope FROM aws_sdk_overlay('sts', 'assume-role');
+----
+request	recursion_detection_header	*
+
+#===----------------------------------------------------------------------===#
+# NULL handling
+#===----------------------------------------------------------------------===#
+
+statement error
+FROM aws_sdk_operations(NULL::VARCHAR);
+----
+must not be NULL
+
+query I
+SELECT aws_sdk_shape_json(NULL, 'x') IS NULL;
+----
+true

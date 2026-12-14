@@ -1,0 +1,35 @@
+# name: test/sql/aws_sdk_contract_roundtrip.test
+# description: The cli_name round trip over the WHOLE baked catalog: every cli_name that
+# group: [sql]
+
+#              aws_sdk_operations() emits, for every operation of every baked service, must
+#              be accepted back by the operation-taking contract functions and resolve to
+#              the same operation. This is the guard for the one way the contract can lie:
+#              publishing a name it then rejects (AwsXformName emitting vs RequireOperation
+#              matching drifting apart - the special-case table and the trailing-acronym
+#              rule are exactly where they used to). Offline by construction: everything
+#              answers from the baked models.
+
+require no_extension_autoloading "EXPECTED: the contract functions are not in the autoload table"
+
+require aws
+
+# This test is offline by construction; never skip on an HTTP-looking error message.
+set ignore_error_messages __never_matched__
+
+# Resolving a cli_name and resolving the PascalCase operation name must yield the same
+# document - aws_sdk_shape_json throws if a name is not accepted at all, and the equality
+# pins that the kebab form resolved to the SAME operation, not merely to some operation.
+query I
+SELECT count(*)
+FROM (SELECT service, operation, cli_name FROM aws_sdk_operations())
+WHERE aws_sdk_shape_json(service, cli_name) IS DISTINCT FROM aws_sdk_shape_json(service, operation);
+----
+0
+
+# The sweep is not vacuous: it covered every baked service and a five-digit operation count.
+query I
+SELECT count(DISTINCT service) = (SELECT (aws_sdk_models_version()).service_count) AND count(*) > 10000
+FROM aws_sdk_operations();
+----
+true
