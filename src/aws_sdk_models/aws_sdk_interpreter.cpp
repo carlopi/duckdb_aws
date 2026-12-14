@@ -16,6 +16,7 @@
 #include "duckdb/common/exception.hpp"
 #include "duckdb/common/limits.hpp"
 #include "duckdb/common/string_util.hpp"
+#include "duckdb/common/types/uuid.hpp"
 #include "duckdb/common/types/blob.hpp"
 #include "duckdb/common/types/timestamp.hpp"
 #include "utf8proc_wrapper.hpp"
@@ -2659,6 +2660,8 @@ AwsSdkCallResult ExecuteAwsSdkCall(DatabaseInstance &db, const AwsServiceModel &
 	// pager (the coordinator) judges the response and settles the budget.
 	auto &budget = attempt_budget.budget;
 	uint64_t last_attempt = 0;
+	// botocore's add_retry_headers: one invocation id for the call, and which attempt each send is
+	auto invocation_id = UUID::ToString(UUID::GenerateRandomUUID());
 	budget.Run([&]() -> HTTPRetryDecision {
 		if (options.interrupt_check) {
 			// A cancelled query must not start another send.
@@ -2668,6 +2671,11 @@ AwsSdkCallResult ExecuteAwsSdkCall(DatabaseInstance &db, const AwsServiceModel &
 		// Re-sign every attempt: X-Amz-Date must be fresh if retries back off for a while.
 		auto signed_request = BuildAwsSdkRequest(model, operation, inputs, region, endpoint_url, credentials, resolved,
 		                                         payload, &options);
+		signed_request.headers.emplace_back("amz-sdk-invocation-id", invocation_id);
+		signed_request.headers.emplace_back(
+		    "amz-sdk-request", options.retry_budget_ms > 0
+		                           ? StringUtil::Format("attempt=%llu", last_attempt)
+		                           : StringUtil::Format("attempt=%llu; max=%llu", last_attempt, options.MaxAttempts()));
 		response = PerformAwsHttpRequest(db, signed_request.method, signed_request.url, signed_request.headers,
 		                                 signed_request.body, options.timeout_seconds, options.max_body_size);
 		if (response.request_made && response.status == 200 && AwsS3Special200Error(model, operation, response.body)) {

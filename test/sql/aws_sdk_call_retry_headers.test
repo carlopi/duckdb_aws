@@ -1,0 +1,40 @@
+# name: test/sql/aws_sdk_call_retry_headers.test
+# description: every send carries botocore's amz-sdk-invocation-id and amz-sdk-request (attempt=n; max=m) headers
+# group: [sql]
+
+require no_extension_autoloading "EXPECTED: aws_sdk_call is not in the autoload table"
+
+require aws
+
+require httpfs
+
+set ignore_error_messages __never_matched__
+
+statement ok
+CREATE SECRET retry_headers_fixture (TYPE aws, KEY_ID 'AKIDEXAMPLE', SECRET 'wJalrXUtnFEMI/K7MDENG+bPxRfiCYEXAMPLEKEY', REGION 'us-east-1');
+
+statement ok
+SET redact_http_logs = false;
+
+statement ok
+CALL enable_logging('HTTP');
+
+# Nothing listens on port 9: two attempts, both fail before a response
+query II
+SELECT call_status.ok, call_status.attempts
+FROM aws_sdk_call('sts get-caller-identity', options := {endpoint: 'http://127.0.0.1:9', retry: 1, timeout: 2});
+----
+false	2
+
+query II
+SELECT list_sort(list(request.headers['amz-sdk-request'])), count(DISTINCT request.headers['amz-sdk-invocation-id'])
+FROM duckdb_logs_parsed('HTTP') WHERE request.url LIKE 'http://127.0.0.1:9%';
+----
+['attempt=1; max=2', 'attempt=2; max=2']	1
+
+# dry_run sends nothing, and shows no attempt
+query I
+SELECT call_request.headers['amz-sdk-request'] IS NULL
+FROM aws_sdk_call('sts get-caller-identity', options := {dry_run: true, region: 'us-east-1'});
+----
+true
