@@ -55,6 +55,9 @@ region = eu-west-1
 
 [profile dispatch-no-source]
 region = eu-west-1
+
+[profile dispatch-merged-sso]
+region = eu-west-1
 EOF
 
 cat > "$STATE_DIR/aws_credentials" <<EOF
@@ -65,6 +68,12 @@ aws_secret_access_key = dispatch_credentials_file_secret
 [dispatch-both-keys-and-process]
 aws_access_key_id = dispatch_both_static_key
 aws_secret_access_key = dispatch_both_static_secret
+
+[dispatch-merged-sso]
+sso_start_url = https://dispatch-test.awsapps.com/start
+sso_region = eu-west-1
+sso_account_id = 123456789012
+sso_role_name = DispatchTestRole
 EOF
 
 # The SDK keys the token cache on sha1(sso_session name) when the profile uses an

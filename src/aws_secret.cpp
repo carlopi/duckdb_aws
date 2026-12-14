@@ -179,6 +179,47 @@ static bool TryLoadProfileFromFile(const Aws::String &file_path, const bool use_
 	return true;
 }
 
+//! The key names a profile's section defines in one config file. The SDK's Profile exposes
+//! single-key lookup (GetValue) but no enumeration of its key/value map, so the both-files
+//! merge in GetAwsProfile rediscovers the names from the file and reads each value back
+//! through the loaded Profile, keeping the SDK's own parsing of the values.
+static void CollectProfileKeyNames(const Aws::String &file_path, const bool use_profile_prefix,
+                                   const std::string &profile_name, set<string> &out_keys) {
+	std::ifstream file(file_path.c_str());
+	if (!file) {
+		return;
+	}
+	string plain_header = "[" + profile_name + "]";
+	string prefixed_header = "[profile " + profile_name + "]";
+	bool in_section = false;
+	string line;
+	while (std::getline(file, line)) {
+		string trimmed = line;
+		StringUtil::LTrim(trimmed);
+		StringUtil::RTrim(trimmed);
+		if (trimmed.empty() || trimmed[0] == '#' || trimmed[0] == ';') {
+			continue;
+		}
+		if (trimmed[0] == '[') {
+			in_section = trimmed == plain_header || (use_profile_prefix && trimmed == prefixed_header);
+			continue;
+		}
+		// An indented line is a continuation / sub-property of the preceding key, not a key
+		if (!in_section || line[0] == ' ' || line[0] == '\t') {
+			continue;
+		}
+		auto separator = trimmed.find('=');
+		if (separator == string::npos) {
+			continue;
+		}
+		string key = trimmed.substr(0, separator);
+		StringUtil::RTrim(key);
+		if (!key.empty()) {
+			out_keys.insert(key);
+		}
+	}
+}
+
 Aws::Config::Profile GetAwsProfile(const std::string &profile_name, const bool require_profile) {
 	EnsureAwsSdkInitialized(); // the SDK config loader needs its runtime
 	// A profile can live in the config file (AWS_CONFIG_FILE, default ~/.aws/config), the shared
@@ -215,6 +256,45 @@ Aws::Config::Profile GetAwsProfile(const std::string &profile_name, const bool r
 		if (merged.GetCredentialProcess().empty()) {
 			merged.SetCredentialProcess(credentials_profile.GetCredentialProcess());
 		}
+		// The SSO members, so an sso profile whose keys live in the credentials file dispatches
+		if (merged.GetSsoStartUrl().empty()) {
+			merged.SetSsoStartUrl(credentials_profile.GetSsoStartUrl());
+		}
+		if (merged.GetSsoRegion().empty()) {
+			merged.SetSsoRegion(credentials_profile.GetSsoRegion());
+		}
+		if (merged.GetSsoAccountId().empty()) {
+			merged.SetSsoAccountId(credentials_profile.GetSsoAccountId());
+		}
+		if (merged.GetSsoRoleName().empty()) {
+			merged.SetSsoRoleName(credentials_profile.GetSsoRoleName());
+		}
+		if (!merged.IsSsoSessionSet() && credentials_profile.IsSsoSessionSet()) {
+			merged.SetSsoSession(credentials_profile.GetSsoSession());
+		}
+		// Every remaining key either file defines (role_session_name, duration_seconds,
+		// credential_source, login_session, ...) is read through GetValue, so the merged
+		// key/value map must carry them all; the typed copies above only cover the members
+		// the SDK parses out. Config wins per key, except the access keys, which follow the
+		// credentials-file-wins rule of SetCredentials above.
+		set<string> key_names;
+		CollectProfileKeyNames(config_file_path, true, profile_name, key_names);
+		CollectProfileKeyNames(credentials_file_path, false, profile_name, key_names);
+		Aws::Map<Aws::String, Aws::String> merged_pairs;
+		for (const auto &key : key_names) {
+			static const set<string> CREDENTIALS_FILE_WINS = {"aws_access_key_id", "aws_secret_access_key",
+			                                                  "aws_session_token"};
+			bool credentials_file_key =
+			    CREDENTIALS_FILE_WINS.count(key) && !credentials_profile.GetCredentials().IsEmpty();
+			auto value = credentials_file_key ? credentials_profile.GetValue(key) : config_profile.GetValue(key);
+			if (value.empty()) {
+				value = credentials_file_key ? config_profile.GetValue(key) : credentials_profile.GetValue(key);
+			}
+			if (!value.empty()) {
+				merged_pairs[key] = value;
+			}
+		}
+		merged.SetAllKeyValPairs(std::move(merged_pairs));
 		return merged;
 	}
 	if (in_config) {

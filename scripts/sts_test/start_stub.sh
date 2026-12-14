@@ -71,6 +71,12 @@ region = eu-west-1
 role_arn = arn:aws:iam::111111111111:role/UnknownSourcedRole
 credential_source = Banana
 region = eu-west-1
+
+[profile stub-role-merged]
+region = eu-west-1
+
+[profile stub-cred-merged]
+region = eu-west-1
 EOF
 
 cat > "$STATE_DIR/aws_credentials" <<EOF
@@ -85,6 +91,17 @@ aws_secret_access_key = stub_base2_secret
 [default]
 aws_access_key_id = stub_default_key
 aws_secret_access_key = stub_default_secret
+
+[stub-role-merged]
+role_arn = arn:aws:iam::111111111111:role/MergedRole
+source_profile = stub-base
+role_session_name = merged-session
+duration_seconds = 2100
+
+[stub-cred-merged]
+role_arn = arn:aws:iam::111111111111:role/MergedEnvRole
+credential_source = Environment
+role_session_name = merged-env-session
 EOF
 
 # AssumeRole calls above this duration get the MaxSessionDuration ValidationError
