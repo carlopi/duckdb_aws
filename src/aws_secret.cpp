@@ -25,9 +25,13 @@
 #include <aws/core/config/AWSConfigFileProfileConfigLoader.h>
 #include <aws/core/config/AWSProfileConfigLoaderBase.h>
 #include <aws/core/config/EndpointResolver.h>
+#include <aws/core/utils/DateTime.h>
+#include <aws/core/utils/HashingUtils.h>
+#include <aws/core/utils/json/JsonSerializer.h>
 #include <aws/identity-management/auth/STSAssumeRoleCredentialsProvider.h>
 #include <aws/rds/RDSClient.h>
 #include <aws/sts/STSClient.h>
+#include <fstream>
 #include <mutex>
 
 #include <sys/stat.h>
@@ -213,6 +217,54 @@ Aws::Config::Profile GetAwsProfile(const std::string &profile_name, const bool r
 	return Aws::Config::Profile(); // empty profile
 }
 
+//! Whether the profile's own contents call for the SSO credentials provider
+static bool ProfileUsesSso(const Aws::Config::Profile &profile) {
+	return profile.IsSsoSessionSet() || !profile.GetSsoStartUrl().empty();
+}
+
+//! The path of the cached SSO token for a profile: <profile dir>/sso/cache/<sha1 hex>.json, keyed on
+//! the sso_session name when the profile has one and on the legacy sso_start_url otherwise, exactly
+//! as the SDK's SSOCredentialsProvider / SSOBearerTokenProvider compute it.
+static string SsoTokenCachePath(const Aws::Config::Profile &profile) {
+	Aws::String cache_key = profile.IsSsoSessionSet() ? profile.GetSsoSession().GetName() : profile.GetSsoStartUrl();
+	Aws::String hashed_key = Aws::Utils::HashingUtils::HexEncode(Aws::Utils::HashingUtils::CalculateSHA1(cache_key));
+	auto profile_directory = Aws::Auth::ProfileConfigFileAWSCredentialsProvider::GetProfileDirectory();
+	return string(profile_directory) + "/sso/cache/" + string(hashed_key) + ".json";
+}
+
+//! Why an SSO profile yielded no credentials, with the command that fixes it. The token cache is
+//! inspected the way the SDK's providers read it, so "missing" and "expired" are reported exactly;
+//! any other failure (e.g. the portal rejecting a valid token) gets the generic wording.
+static string DescribeSsoLoginHelp(const string &profile_name) {
+	auto profile = GetAwsProfile(profile_name, false);
+	string login_command = "aws sso login --profile " + profile_name;
+	if (!ProfileUsesSso(profile)) {
+		return "";
+	}
+	auto token_path = SsoTokenCachePath(profile);
+	std::ifstream token_file(token_path.c_str());
+	if (!token_file) {
+		return StringUtil::Format("\nThe profile '%s' uses AWS IAM Identity Center (SSO) and no SSO token is "
+		                          "cached for it. Run `%s` and retry.",
+		                          profile_name, login_command);
+	}
+	Aws::Utils::Json::JsonValue token_doc(token_file);
+	if (token_doc.WasParseSuccessful()) {
+		Aws::Utils::Json::JsonView token_view(token_doc);
+		Aws::Utils::DateTime expires_at(token_view.GetString("expiresAt"), Aws::Utils::DateFormat::ISO_8601);
+		if (token_view.GetString("accessToken").empty() || !expires_at.WasParseSuccessful() ||
+		    expires_at < Aws::Utils::DateTime::Now()) {
+			return StringUtil::Format("\nThe profile '%s' uses AWS IAM Identity Center (SSO) and the cached SSO "
+			                          "token has expired. Run `%s` and retry.",
+			                          profile_name, login_command);
+		}
+	}
+	return StringUtil::Format("\nThe profile '%s' uses AWS IAM Identity Center (SSO), but the SSO service returned "
+	                          "no credentials for it. Check the profile's sso_account_id and sso_role_name, or run "
+	                          "`%s` and retry.",
+	                          profile_name, login_command);
+}
+
 //! Whether the container runtime (ECS, EKS Pod Identity) advertises a container credentials endpoint
 static bool ContainerCredentialsEndpointSet(DatabaseInstance &db) {
 	using Aws::Auth::GeneralHTTPCredentialsProvider;
@@ -248,14 +300,7 @@ public:
 				aws_profile.SetExternalId(external_id);
 				AddSTSProvider(aws_profile);
 			} else if (item == "sso") {
-				// The SSO portal HTTPS call needs the detected CA path and app id too
-				auto sso_config =
-				    Aws::MakeShared<Aws::Client::ClientConfiguration>("DuckDBAwsSSO", BuildClientConfigWithCa());
-				if (profile.empty()) {
-					AddProvider(std::make_shared<Aws::Auth::SSOCredentialsProvider>(Aws::String(), sso_config));
-				} else {
-					AddProvider(std::make_shared<Aws::Auth::SSOCredentialsProvider>(profile.c_str(), sso_config));
-				}
+				AddSsoProvider(profile);
 			} else if (item == "env") {
 				AddProvider(std::make_shared<Aws::Auth::EnvironmentAWSCredentialsProvider>());
 			} else if (item == "instance") {
@@ -312,7 +357,7 @@ public:
 				if (profile.empty()) {
 					AddProvider(std::make_shared<Aws::Auth::ProfileConfigFileAWSCredentialsProvider>());
 				} else {
-					AddConfigProvider(require_credentials, profile, assume_role_arn, external_id);
+					AddConfigProvider(db, require_credentials, profile, assume_role_arn, external_id);
 				}
 			} else {
 				throw InvalidInputException("Unknown provider found while parsing AWS credential chain string: '%s'",
@@ -321,8 +366,8 @@ public:
 		}
 	}
 
-	void AddConfigProvider(const bool require_credentials, const string &profile_name, const string &assume_role_arn,
-	                       const string &external_id) {
+	void AddConfigProvider(DatabaseInstance &db, const bool require_credentials, const string &profile_name,
+	                       const string &assume_role_arn, const string &external_id) {
 		auto profile = GetAwsProfile(profile_name, require_credentials);
 		if (!profile.GetRoleArn().empty() && !assume_role_arn.empty()) {
 			throw InvalidInputException(
@@ -342,10 +387,75 @@ public:
 			profile.SetExternalId(external_id);
 		}
 		if (!profile.GetRoleArn().empty()) {
+			DUCKDB_LOG_DEBUG(db, "aws.CredentialChain: profile '%s' resolves via sts (role_arn set)", profile_name);
 			AddSTSProvider(profile);
 		} else {
-			AddProvider(std::make_shared<Aws::Auth::ProfileConfigFileAWSCredentialsProvider>(profile_name.c_str()));
+			AddProfileDispatchProvider(db, profile, profile_name);
 		}
+	}
+
+	//! The `config` chain item for a profile without a role: pick the provider the profile's own
+	//! contents call for, the way the AWS CLI resolves a profile. The SDK's
+	//! ProfileConfigFileAWSCredentialsProvider reads static keys only, so an SSO or
+	//! credential_process profile resolved through it silently yields no credentials.
+	void AddProfileDispatchProvider(DatabaseInstance &db, const Aws::Config::Profile &profile,
+	                                const string &profile_name) {
+		// SSO resolves before static keys, matching the AWS CLI's resolution order.
+		if (ProfileUsesSso(profile)) {
+			DUCKDB_LOG_DEBUG(db, "aws.CredentialChain: profile '%s' resolves via sso (%s set)", profile_name,
+			                 profile.IsSsoSessionSet() ? "sso_session" : "sso_start_url");
+			AddSsoProvider(profile_name);
+			return;
+		}
+		// Static keys in the shared credentials file outrank credential_process; keys that live only
+		// in the config file rank below it. Same order as the AWS CLI.
+		Aws::Config::Profile credentials_file_profile;
+		bool credentials_file_keys =
+		    TryLoadProfileFromFile(Aws::Auth::ProfileConfigFileAWSCredentialsProvider::GetCredentialsProfileFilename(),
+		                           false, profile_name, credentials_file_profile) &&
+		    !credentials_file_profile.GetCredentials().IsEmpty();
+		if (credentials_file_keys) {
+			DUCKDB_LOG_DEBUG(db, "aws.CredentialChain: profile '%s' resolves via static keys (credentials file)",
+			                 profile_name);
+			AddProvider(std::make_shared<Aws::Auth::ProfileConfigFileAWSCredentialsProvider>(profile_name.c_str()));
+			return;
+		}
+		if (!profile.GetCredentialProcess().empty()) {
+			DUCKDB_LOG_DEBUG(db, "aws.CredentialChain: profile '%s' resolves via credential_process", profile_name);
+			AddProvider(std::make_shared<Aws::Auth::ProcessCredentialsProvider>(profile_name.c_str()));
+			return;
+		}
+		if (!profile.GetCredentials().IsEmpty()) {
+			// Keys defined only in the config file: the SDK's profile provider reads the credentials
+			// file alone and would miss them.
+			DUCKDB_LOG_DEBUG(db, "aws.CredentialChain: profile '%s' resolves via static keys (config file)",
+			                 profile_name);
+			AddProvider(std::make_shared<Aws::Auth::SimpleAWSCredentialsProvider>(profile.GetCredentials()));
+			return;
+		}
+		DUCKDB_LOG_DEBUG(db, "aws.CredentialChain: profile '%s' defines no credential source", profile_name);
+		AddProvider(std::make_shared<Aws::Auth::ProfileConfigFileAWSCredentialsProvider>(profile_name.c_str()));
+	}
+
+	void AddSsoProvider(const string &profile_name) {
+		// The SSO portal HTTPS call needs the detected CA path and app id too
+		auto sso_config = Aws::MakeShared<Aws::Client::ClientConfiguration>("DuckDBAwsSSO", BuildClientConfigWithCa());
+		if (profile_name.empty()) {
+			AddProvider(std::make_shared<Aws::Auth::SSOCredentialsProvider>(Aws::String(), sso_config));
+			sso_profile_hint = Aws::Auth::GetConfigProfileName().c_str();
+		} else {
+			AddProvider(std::make_shared<Aws::Auth::SSOCredentialsProvider>(profile_name.c_str(), sso_config));
+			sso_profile_hint = profile_name;
+		}
+	}
+
+	//! Actionable context appended to the Secret Validation Failure message when this chain
+	//! resolved no credentials, e.g. the `aws sso login` command that refreshes an SSO token.
+	string GetFailureHelp() const {
+		if (!sso_profile_hint.empty()) {
+			return DescribeSsoLoginHelp(sso_profile_hint);
+		}
+		return "";
 	}
 
 	void AddSTSProvider(const Aws::Config::Profile &profile) {
@@ -361,6 +471,11 @@ public:
 			    assume_role_arn, Aws::String(), Aws::String(), Aws::Auth::DEFAULT_CREDS_LOAD_FREQ_SECONDS, sts_client));
 		}
 	}
+
+private:
+	//! Set when the chain included an SSO provider: the profile it reads, so a failed resolution
+	//! can name the `aws sso login --profile <name>` command that fixes it.
+	string sso_profile_hint;
 };
 
 static std::shared_ptr<Aws::Auth::AWSCredentialsProvider> BuildDefaultAwsCredentialsProvider(DatabaseInstance &db) {
@@ -532,10 +647,12 @@ unique_ptr<BaseSecret> CreateAWSSecretFromCredentialChain(ClientContext &context
 		    "profile in ~/.aws/config or configure the AWS_REGION or AWS_DEFAULT_REGION environment variables.")
 	}
 
+	std::shared_ptr<DuckDBCustomAWSCredentialsProviderChain> chain_provider;
 	if (!chain.empty()) {
-		DuckDBCustomAWSCredentialsProviderChain provider(*context.db, chain, require_credentials, profile, assume_role,
-		                                                 external_id, web_identity_token_file, session_name);
-		credentials = provider.GetAWSCredentials();
+		chain_provider = Aws::MakeShared<DuckDBCustomAWSCredentialsProviderChain>(
+		    "DuckDBCustomChain", *context.db, chain, require_credentials, profile, assume_role, external_id,
+		    web_identity_token_file, session_name);
+		credentials = chain_provider->GetAWSCredentials();
 	} else {
 		if (input.options.find("profile") != input.options.end()) {
 			EnsureAwsSdkInitialized();
@@ -547,20 +664,22 @@ unique_ptr<BaseSecret> CreateAWSSecretFromCredentialChain(ClientContext &context
 	}
 
 	if (credentials.IsEmpty() && chain.empty()) {
-		// handle case where requested profile uses STS, but no chain was declared. In this case,
-		// The aws-spp-sdk will not pick up credentials via sts. Unclear why.
-		// Instead we need to find the profile and grab the arn&external_id using "config" chain.
-		// Then we create the credentials using an sts provider. This (should) be the default behavior of the SDK
-		// see https://docs.aws.amazon.com/sdk-for-cpp/v1/developer-guide/credproviders.html
+		// The profile may need a provider the plain profile/default lookup above does not run
+		// (SSO, credential_process, an assumed role): resolve it through the "config" chain item,
+		// which dispatches on the profile's contents.
 		chain = "config";
-		DuckDBCustomAWSCredentialsProviderChain provider(*context.db, chain, require_credentials, profile, assume_role,
-		                                                 external_id);
-		credentials = provider.GetAWSCredentials();
+		chain_provider = Aws::MakeShared<DuckDBCustomAWSCredentialsProviderChain>(
+		    "DuckDBCustomChain", *context.db, chain, require_credentials, profile, assume_role, external_id);
+		credentials = chain_provider->GetAWSCredentials();
 	}
 
 	if (credentials.IsEmpty() && require_credentials) {
-		throw InvalidConfigurationException(
-		    ConstructErrorMessage(chain, profile, assume_role, external_id, web_identity_token_file, session_name));
+		string message =
+		    ConstructErrorMessage(chain, profile, assume_role, external_id, web_identity_token_file, session_name);
+		if (chain_provider) {
+			message += chain_provider->GetFailureHelp();
+		}
+		throw InvalidConfigurationException(message);
 	}
 
 	auto scope = input.scope;

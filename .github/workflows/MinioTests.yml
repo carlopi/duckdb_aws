@@ -144,6 +144,13 @@ jobs:
           ./build/release/test/unittest test/sql/env/aws_secret_refresh_offline.test
           kill "$AWS_REFRESH_STUB_PID"
 
+      - name: Run offline profile-dispatch env test
+        shell: bash
+        run: |
+          # Offline: profiles resolve against local fixture files only, see the test header
+          eval "$(scripts/credential_dispatch_test/start_fixture.sh)"
+          ./build/release/test/unittest test/sql/env/aws_secret_profile_dispatch.test
+
       - name: Run mitmproxy
         shell: bash
         run: |
