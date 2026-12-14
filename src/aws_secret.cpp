@@ -106,6 +106,22 @@ Aws::Client::ClientConfiguration BuildClientConfigWithCa() {
 	return cfg;
 }
 
+//! A hostname label (RFC 1123, plus the underscore some resolvers accept). Values that end up
+//! inside an endpoint hostname (the region, the r2 account id) must be labels: anything else
+//! (a dot, slash, colon, '@', whitespace) could splice a different host into the URL the
+//! secret's credentials are sent to.
+static bool IsHostnameLabel(const string &text) {
+	if (text.empty() || text.size() > 63) {
+		return false;
+	}
+	for (auto c : text) {
+		if (!StringUtil::CharacterIsAlphaNumeric(c) && c != '-' && c != '_') {
+			return false;
+		}
+	}
+	return text.front() != '-' && text.back() != '-';
+}
+
 //! Parse and set the remaining options
 static void ParseCoreS3Config(CreateSecretInput &input, KeyValueSecret &secret) {
 	vector<string> options = {"key_id", "secret", "region", "endpoint", "session_token", "url_style", "use_ssl",
@@ -1103,6 +1119,11 @@ unique_ptr<BaseSecret> CreateAWSSecretFromCredentialChain(ClientContext &context
 
 	// Region MUST be set according to the SDK https://docs.aws.amazon.com/sdkref/latest/guide/feature-region.html
 	string region = ResolveAwsRegion(context, TryGetStringParam(input, "region"), profile);
+	if (!region.empty() && !IsHostnameLabel(region)) {
+		throw InvalidInputException("'%s' is not a valid region: a region becomes part of request hostnames, so it "
+		                            "may only contain letters, digits and hyphens",
+		                            region);
+	}
 
 	if (input.type == "rds") {
 		if (chain.empty()) {
@@ -1260,7 +1281,14 @@ unique_ptr<BaseSecret> CreateAWSSecretFromCredentialChain(ClientContext &context
 			result->secret_map["endpoint"] = "s3.amazonaws.com";
 		} else if (input.type == "r2") {
 			if (input.options.find("account_id") != input.options.end()) {
-				result->secret_map["endpoint"] = input.options["account_id"].ToString() + ".r2.cloudflarestorage.com";
+				auto account_id = input.options["account_id"].ToString();
+				if (!IsHostnameLabel(account_id)) {
+					throw InvalidInputException("ACCOUNT_ID '%s' is not a valid hostname label: it becomes part of "
+					                            "the r2 endpoint hostname, so it may only contain letters, digits "
+					                            "and hyphens",
+					                            account_id);
+				}
+				result->secret_map["endpoint"] = account_id + ".r2.cloudflarestorage.com";
 			}
 		} else if (input.type == "gcs") {
 			result->secret_map["endpoint"] = "storage.googleapis.com";
