@@ -108,18 +108,10 @@ Aws::Client::ClientConfiguration BuildClientConfigWithCa() {
 
 //! Parse and set the remaining options
 static void ParseCoreS3Config(CreateSecretInput &input, KeyValueSecret &secret) {
-	vector<string> options = {"key_id",
-	                          "secret",
-	                          "region",
-	                          "endpoint",
-	                          "session_token",
-	                          "url_style",
-	                          "use_ssl",
+	vector<string> options = {"key_id", "secret", "region", "endpoint", "session_token", "url_style", "use_ssl",
 	                          "requester_pays",
-	                          "s3_url_compatibility_mode",
-	                          "http_proxy",
-	                          "http_proxy_username",
-	                          "http_proxy_password"};
+	                          // The registered named parameter; httpfs reads the key under either name
+	                          "url_compatibility_mode", "http_proxy", "http_proxy_username", "http_proxy_password"};
 	for (const auto &val : options) {
 		auto set_region_param = input.options.find(val);
 		if (set_region_param != input.options.end()) {
