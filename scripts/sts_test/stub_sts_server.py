@@ -8,9 +8,10 @@ really reached the wire and that the real expiration reached the secret.
 
 Every request is appended to <state_dir>/requests.log as a CSV row:
 
-    action,role_arn,session_name,duration_seconds,external_id,signer
+    action,role_arn,session_name,duration_seconds,external_id,signer,user_agent
 
-``signer`` is the access key id from the SigV4 Authorization header. When
+``signer`` is the access key id from the SigV4 Authorization header; ``user_agent`` is
+the request's User-Agent header (commas replaced by ``;`` to keep the row parseable). When
 <state_dir>/max_duration.txt exists and a request asks for more, the stub answers
 the same 400 ValidationError document real STS sends for a DurationSeconds above
 the role's MaxSessionDuration.
@@ -77,10 +78,13 @@ class StubHandler(BaseHTTPRequestHandler):
         duration = params.get("DurationSeconds", "")
         external_id = params.get("ExternalId", "")
 
+        user_agent = self.headers.get("User-Agent", "").replace(",", ";")
+
         with LOG_LOCK:
             with open(os.path.join(self.state_dir, "requests.log"), "a", encoding="utf-8") as handle:
                 handle.write(
-                    "%s,%s,%s,%s,%s,%s\n" % (action, role_arn, session_name, duration, external_id, self._signer())
+                    "%s,%s,%s,%s,%s,%s,%s\n"
+                    % (action, role_arn, session_name, duration, external_id, self._signer(), user_agent)
                 )
 
         if action != "AssumeRole":

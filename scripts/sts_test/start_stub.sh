@@ -114,3 +114,6 @@ echo "export AWS_SHARED_CREDENTIALS_FILE=$STATE_DIR/aws_credentials"
 echo "export AWS_ACCESS_KEY_ID=stub_env_key"
 echo "export AWS_SECRET_ACCESS_KEY=stub_env_secret"
 echo "export AWS_REGION=eu-west-1"
+# A user-set app id replaces the extension's app/duckdb/<version> User-Agent token; clear it so
+# the suite's User-Agent assertions see the default
+echo "export AWS_SDK_UA_APP_ID="

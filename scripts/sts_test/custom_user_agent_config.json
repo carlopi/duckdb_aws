@@ -1,0 +1,6 @@
+{
+    "description": "Startup settings for test/sql/env/aws_secret_sts_stub_custom_ua.test: custom_user_agent can only be set when the database is created",
+    "settings": [
+        {"name": "custom_user_agent", "value": "duckdb-aws-stub-test/1.0"}
+    ]
+}

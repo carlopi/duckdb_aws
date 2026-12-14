@@ -19,6 +19,12 @@ static constexpr bool AWS_NETWORK_VIA_DUCKDB_DEFAULT = true;
 static constexpr bool AWS_NETWORK_VIA_DUCKDB_DEFAULT = false;
 #endif
 
+//! The DatabaseInstance AWS SDK clients constructed on this thread belong to: the one bound
+//! with AwsInstanceBinding, else the one that most recently loaded the extension. Null only
+//! when neither is alive. Lets configuration builders read instance settings (e.g.
+//! custom_user_agent) from the same instance the HTTP client factory resolves.
+shared_ptr<DatabaseInstance> TryResolveBoundAwsInstance();
+
 //! Install an AWS SDK HttpClientFactory routing all AWS SDK HTTP through DuckDB's
 //! HTTPUtil, whichever transport the DatabaseInstance has registered (httpfs curl on
 //! native, browser fetch under wasm). Lets the extension build for wasm without

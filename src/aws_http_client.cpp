@@ -497,6 +497,15 @@ bool IsAwsSdkInitialized() {
 	return sdk_initialized.load();
 }
 
+shared_ptr<DatabaseInstance> TryResolveBoundAwsInstance() {
+	auto bound = bound_instance.lock();
+	if (bound) {
+		return bound;
+	}
+	lock_guard<mutex> guard(fallback_db_mutex);
+	return fallback_db.lock();
+}
+
 void RegisterDuckDBAwsHttpClientFactory(DatabaseInstance &db) {
 	// NOTE: Aws::Http::SetHttpClientFactory is process-global, so with several DatabaseInstances
 	// in one process the last LOAD wins and all AWS traffic follows that instance's HTTP

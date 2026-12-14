@@ -92,6 +92,17 @@ Aws::Client::ClientConfiguration BuildClientConfigWithCa() {
 	if (cfg.appId.empty()) {
 		cfg.appId = DuckDBAwsUserAgentAppId();
 	}
+	// custom_user_agent is caller metadata DuckDB appends to its own User-Agent; the SDK offers
+	// no append hook (a non-empty cfg.userAgent replaces the computed string wholesale), so the
+	// override is the SDK's own computed value - which carries the app/duckdb token above -
+	// plus the custom text. Fixed at database startup, like the DuckDB HTTP transports read it.
+	auto db = TryResolveBoundAwsInstance();
+	if (db) {
+		auto &custom_user_agent = DBConfig::GetConfig(*db).options.custom_user_agent;
+		if (!custom_user_agent.empty()) {
+			cfg.userAgent = Aws::Client::ComputeUserAgentString(&cfg) + " " + custom_user_agent.c_str();
+		}
+	}
 	return cfg;
 }
 

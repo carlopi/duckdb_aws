@@ -157,6 +157,11 @@ jobs:
           # Offline: a local stub plays the STS endpoint, see the test header
           eval "$(scripts/sts_test/start_stub.sh)"
           ./build/release/test/unittest test/sql/env/aws_secret_sts_stub.test
+          # custom_user_agent can only be set at database startup, so it gets its own run
+          # under a test configuration that sets it
+          DUCKDB_AWS_STUB_CUSTOM_UA='duckdb-aws-stub-test/1.0' ./build/release/test/unittest \
+            --test-config scripts/sts_test/custom_user_agent_config.json \
+            test/sql/env/aws_secret_sts_stub_custom_ua.test
           kill "$DUCKDB_AWS_STS_STUB_PID"
 
       - name: Run mitmproxy
