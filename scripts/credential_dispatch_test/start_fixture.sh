@@ -48,6 +48,13 @@ region = eu-west-1
 [profile dispatch-both-keys-and-process]
 credential_process = $PYTHON -I $SCRIPT_DIR/credential_process.py
 region = eu-west-1
+
+[profile dispatch-login]
+login_session = arn:aws:signin::123456789012:session/duckdb-dispatch-test
+region = eu-west-1
+
+[profile dispatch-no-source]
+region = eu-west-1
 EOF
 
 cat > "$STATE_DIR/aws_credentials" <<EOF

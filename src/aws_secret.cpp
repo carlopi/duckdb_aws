@@ -19,6 +19,7 @@
 #include <aws/core/Aws.h>
 #include <aws/core/auth/AWSCredentialsProviderChain.h>
 #include <aws/core/auth/GeneralHTTPCredentialsProvider.h>
+#include <aws/core/auth/LoginCredentialsProvider.h>
 #include <aws/core/auth/SSOCredentialsProvider.h>
 #include <aws/core/auth/STSCredentialsProvider.h>
 #include <aws/core/client/ClientConfiguration.h>
@@ -224,11 +225,18 @@ static bool ProfileUsesSso(const Aws::Config::Profile &profile) {
 	return profile.IsSsoSessionSet() || !profile.GetSsoStartUrl().empty();
 }
 
+//! Whether the profile's own contents call for the `aws login` credentials provider
+static bool ProfileUsesLogin(const Aws::Config::Profile &profile) {
+	return !profile.GetValue("login_session").empty();
+}
+
 //! Whether the profile itself defines a non-role credential source: static keys (GetAwsProfile
-//! merges both files, so keys from either are visible), SSO, or a credential_process. This is
-//! what a role profile that names itself as source_profile resolves its base credentials to.
+//! merges both files, so keys from either are visible), SSO, a credential_process, or an
+//! `aws login` session. This is what a role profile that names itself as source_profile
+//! resolves its base credentials to.
 static bool ProfileHasOwnCredentials(const Aws::Config::Profile &profile) {
-	return ProfileUsesSso(profile) || !profile.GetCredentialProcess().empty() || !profile.GetCredentials().IsEmpty();
+	return ProfileUsesSso(profile) || !profile.GetCredentialProcess().empty() || !profile.GetCredentials().IsEmpty() ||
+	       ProfileUsesLogin(profile);
 }
 
 //! The path of the cached SSO token for a profile: <profile dir>/sso/cache/<sha1 hex>.json, keyed on
@@ -432,6 +440,8 @@ public:
 				AddSTSProvider(db, aws_profile, session_name, duration_seconds);
 			} else if (item == "sso") {
 				AddSsoProvider(profile);
+			} else if (item == "login") {
+				AddLoginProvider(profile);
 			} else if (item == "env") {
 				AddProvider(std::make_shared<Aws::Auth::EnvironmentAWSCredentialsProvider>());
 			} else if (item == "instance") {
@@ -577,12 +587,49 @@ public:
 			                 profile_name);
 			return std::make_shared<Aws::Auth::SimpleAWSCredentialsProvider>(profile.GetCredentials());
 		}
+		if (ProfileUsesLogin(profile)) {
+			DUCKDB_LOG_DEBUG(db, "aws.CredentialChain: profile '%s' resolves via login (login_session set)",
+			                 profile_name);
+			return BuildLoginProvider(profile_name);
+		}
 		DUCKDB_LOG_DEBUG(db, "aws.CredentialChain: profile '%s' defines no credential source", profile_name);
 		return std::make_shared<Aws::Auth::ProfileConfigFileAWSCredentialsProvider>(profile_name.c_str());
 	}
 
 	void AddSsoProvider(const string &profile_name) {
 		AddProvider(BuildSsoProvider(profile_name));
+	}
+
+	void AddLoginProvider(const string &profile_name) {
+		AddProvider(BuildLoginProvider(profile_name));
+	}
+
+	//! The provider for a profile written by `aws login` (its login_session key names the session;
+	//! the SDK's CRT-backed LoginCredentialsProvider exchanges the cached login token)
+	std::shared_ptr<Aws::Auth::AWSCredentialsProvider> BuildLoginProvider(const string &profile_name) {
+		if (AWS_DISABLE_IMDS) {
+			// The CRT transport behind this provider opens raw sockets, which cannot work in a browser
+			throw InvalidConfigurationException("Chain value 'login' is not available under WebAssembly");
+		}
+		auto effective_profile = profile_name.empty() ? string(Aws::Auth::GetConfigProfileName()) : profile_name;
+		auto profile = GetAwsProfile(effective_profile, false);
+		auto login_session = profile.GetValue("login_session");
+		if (login_session.empty()) {
+			throw InvalidConfigurationException(
+			    "Chain value 'login' requires a login_session in profile '%s'; run `aws login%s` to create one",
+			    effective_profile, effective_profile == "default" ? string() : " --profile " + effective_profile);
+		}
+		// Start from the detected client configuration so the region and the
+		// AWS_LOGIN_CACHE_DIRECTORY override apply, then pin the session from the named profile
+		// (the configuration's own lookup only reads the ambient profile).
+		auto config = BuildClientConfigWithCa().ResolveCredentialProviderConfig();
+		config.profile = effective_profile;
+		config.loginCredentialProviderConfig.loginSession = login_session;
+		if (!profile.GetRegion().empty()) {
+			config.region = profile.GetRegion();
+		}
+		login_profile_hint = effective_profile;
+		return std::make_shared<Aws::Auth::LoginCredentialsProvider>(config);
 	}
 
 	std::shared_ptr<Aws::Auth::AWSCredentialsProvider> BuildSsoProvider(const string &profile_name) {
@@ -609,6 +656,12 @@ public:
 		}
 		if (!sso_profile_hint.empty()) {
 			help += DescribeSsoLoginHelp(sso_profile_hint);
+		}
+		if (!login_profile_hint.empty()) {
+			help += StringUtil::Format("\nThe profile '%s' uses an `aws login` session and it produced no "
+			                           "credentials; the session may have expired. Run `aws login%s` and retry.",
+			                           login_profile_hint,
+			                           login_profile_hint == "default" ? string() : " --profile " + login_profile_hint);
 		}
 		return help;
 	}
@@ -760,6 +813,8 @@ private:
 	//! Set when the chain included an SSO provider: the profile it reads, so a failed resolution
 	//! can name the `aws sso login --profile <name>` command that fixes it.
 	string sso_profile_hint;
+	//! Likewise for a profile written by `aws login`
+	string login_profile_hint;
 	//! Set when the chain included an AssumeRole provider: a failed resolution can then surface
 	//! the error STS answered with.
 	std::shared_ptr<DuckDBSTSAssumeRoleCredentialsProvider> sts_provider_hint;
@@ -770,7 +825,12 @@ static std::shared_ptr<Aws::Auth::AWSCredentialsProvider> BuildDefaultAwsCredent
 	if constexpr (AWS_DISABLE_IMDS) {
 		return Aws::MakeShared<DuckDBCustomAWSCredentialsProviderChain>("DuckDBAwsDefault", db, "env;config", false);
 	} else {
-		return Aws::MakeShared<Aws::Auth::DefaultAWSCredentialsProviderChain>("DuckDBAwsDefault");
+		// The configuration-carrying constructor is the one that includes the `aws login`
+		// provider in the chain (the no-arg form omits it); the configuration also hands the
+		// detected CA path and the ambient profile to every provider in it.
+		auto config = BuildClientConfigWithCa();
+		return Aws::MakeShared<Aws::Auth::DefaultAWSCredentialsProviderChain>("DuckDBAwsDefault",
+		                                                                      config.ResolveCredentialProviderConfig());
 	}
 }
 
