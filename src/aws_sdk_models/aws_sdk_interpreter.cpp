@@ -25,6 +25,7 @@
 #include "duckdb/main/client_context.hpp"
 #include "duckdb/main/database.hpp"
 #include "duckdb/main/http/http_util.hpp"
+#include "duckdb/logging/logger.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -2677,7 +2678,8 @@ AwsSdkCallResult ExecuteAwsSdkCall(DatabaseInstance &db, const AwsServiceModel &
 		                           ? StringUtil::Format("attempt=%llu", last_attempt)
 		                           : StringUtil::Format("attempt=%llu; max=%llu", last_attempt, options.MaxAttempts()));
 		response = PerformAwsHttpRequest(db, signed_request.method, signed_request.url, signed_request.headers,
-		                                 signed_request.body, options.timeout_seconds, options.max_body_size);
+		                                 signed_request.body, options.timeout_seconds, options.max_body_size,
+		                                 options.logger);
 		if (response.request_made && response.status == 200 && AwsS3Special200Error(model, operation, response.body)) {
 			// botocore's _handle_200_error + _update_status_code: S3 can embed an error
 			// document in a 200 body; treat it as a retryable 500.
@@ -2715,6 +2717,23 @@ AwsSdkCallResult ExecuteAwsSdkCall(DatabaseInstance &db, const AwsServiceModel &
 			uint64_t floor_ms = 0;
 			if (it != response.headers.end() && HTTPRetryBudget::TryParseRetryAfterMs(it->second, floor_ms)) {
 				backoff_ms = MaxValue<int64_t>(backoff_ms, NumericCast<int64_t>(floor_ms));
+			}
+		}
+		// Logged before the wait, with the same logger as the request itself (the caller's connection, else the
+		// database's): the failed attempt is otherwise gone once call_status reports the last one.
+		{
+			auto &retry_logger = options.logger ? Logger::Get(options.logger) : Logger::Get(db);
+			if (retry_logger.ShouldLog(AwsSdkCallRetryLogType::NAME, AwsSdkCallRetryLogType::LEVEL)) {
+				AwsRetryEvent event;
+				event.service = model.service_name;
+				event.operation = operation.name;
+				event.error_code = status.error_code;
+				event.http_status = response.request_made ? response.status : -1;
+				event.retry = last_attempt;
+				event.request_id = response.request_made ? RequestIdFromHeaders(response.headers) : string();
+				event.backoff_ms = backoff_ms;
+				retry_logger.WriteLog(AwsSdkCallRetryLogType::NAME, AwsSdkCallRetryLogType::LEVEL,
+				                      AwsSdkCallRetryLogType::ConstructLogMessage(event));
 			}
 		}
 		// The budget's own wait is zero (AwsBudgetParams); this sliced wait honors

@@ -8,6 +8,7 @@
 #include "duckdb/common/vector.hpp"
 
 namespace duckdb {
+class Logger;
 class DatabaseInstance;
 
 //! Default of the aws_network_calls_via_duckdb setting. Opt-in on native, where the AWS
@@ -74,8 +75,10 @@ struct AwsRawHttpResponse {
 //! stops GET receives early once the body passes the bound (body_overflow is set); the other
 //! methods buffer through the transport's own path, which has no streaming hook, so their bound
 //! is applied by the caller after the fact.
+//! 'logger', when given, logs the request (else the database-wide logger does)
 AwsRawHttpResponse PerformAwsHttpRequest(DatabaseInstance &db, const string &method, const string &url,
                                          const vector<pair<string, string>> &headers, const string &body,
-                                         idx_t timeout_seconds, idx_t max_response_bytes = 0);
+                                         idx_t timeout_seconds, idx_t max_response_bytes = 0,
+                                         const shared_ptr<Logger> &logger = nullptr);
 
 } // namespace duckdb

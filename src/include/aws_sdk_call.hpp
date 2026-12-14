@@ -14,6 +14,8 @@
 #include "aws_sigv4.hpp"
 #include "duckdb/common/case_insensitive_map.hpp"
 #include "duckdb/common/types/value.hpp"
+#include "duckdb/logging/log_type.hpp"
+#include "duckdb/logging/logger.hpp"
 
 #include <functional>
 #include <memory>
@@ -30,6 +32,20 @@ class DatabaseInstance;
 enum class AwsRetryMode : uint8_t { STANDARD, LEGACY };
 
 //! How a call is made - never what is sent (that is `inputs`).
+//! One retry decision of a call: the failed attempt and the wait before the next one (logged as AwsSdkCallRetry)
+struct AwsRetryEvent {
+	string service;
+	string operation;
+	//! The failed attempt's error code; empty when it got no response with one (transport failure)
+	string error_code;
+	//! <0 when the failed attempt got no HTTP response
+	int32_t http_status = -1;
+	//! 1 for the first retry
+	uint64_t retry = 0;
+	string request_id;
+	int64_t backoff_ms = 0;
+};
+
 struct AwsCallOptions {
 	string region;
 	//! Endpoint precedence: this field, else the AWS-standard environment overrides
@@ -66,6 +82,10 @@ struct AwsCallOptions {
 	//! so a cancelled query never backs off further or starts another send). Unset, sends
 	//! and waits are not interruptible.
 	std::function<void()> interrupt_check;
+	//! The logger the requests (HTTP log) and retries (AwsSdkCallRetry) are logged with: the SQL entry points install
+	//! the calling connection's, so its rows carry its connection, transaction and query; unset, the database-wide
+	//! logger
+	shared_ptr<Logger> logger;
 	//! Per-request transport timeout; 0 keeps the transport default
 	idx_t timeout_seconds = 0;
 	//! Response bodies are buffered whole (streaming blob outputs included); a body larger
@@ -147,6 +167,22 @@ struct AwsSdkOp {
 //! caller set one), so sends and backoff waits stop when the query is cancelled or its
 //! max_execution_time deadline passes. Every SQL entry point calls this.
 void AwsInstallInterruptCheck(AwsCallOptions &options, ClientContext &context);
+//! Installs the connection's logger as options.logger (no-op when the caller set one). Every SQL entry point calls
+//! this.
+void AwsInstallConnectionLogger(AwsCallOptions &options, ClientContext &context);
+
+//! A retry aws_sdk_call decided on, logged before the wait: the failed attempt's 'error' code and HTTP 'status'
+//! (NULL when it got no response), the 'retry' number (1 for the first), its 'request_id' and the 'backoff_ms' wait
+class AwsSdkCallRetryLogType : public LogType {
+public:
+	static constexpr const char *NAME = "AwsSdkCallRetry";
+	static constexpr LogLevel LEVEL = LogLevel::LOG_WARNING;
+
+	AwsSdkCallRetryLogType();
+
+	static LogicalType GetLogType();
+	static string ConstructLogMessage(const AwsRetryEvent &event);
+};
 
 //! The S3 path a call acts on ("s3://<bucket>[/<key>]"), from the operation's modeled Bucket
 //! (and Key) input members - what scope-aware unnamed-secret lookup scores secrets against.

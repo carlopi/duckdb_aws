@@ -1,0 +1,57 @@
+# name: test/sql/aws_sdk_call_retry_log.test
+# description: every retry aws_sdk_call decides on is logged (AwsSdkCallRetry) to the calling connection
+# group: [sql]
+
+require no_extension_autoloading "EXPECTED: aws_sdk_call is not in the autoload table"
+
+require aws
+
+require httpfs
+
+set ignore_error_messages __never_matched__
+
+statement ok
+CREATE SECRET retry_log_fixture (TYPE aws, KEY_ID 'AKIDEXAMPLE', SECRET 'wJalrXUtnFEMI/K7MDENG+bPxRfiCYEXAMPLEKEY', REGION 'us-east-1');
+
+statement ok
+CALL enable_logging('AwsSdkCallRetry', storage = 'memory');
+
+# Nothing listens on port 9: three attempts, two retries
+query I
+SELECT call_status.attempts
+FROM aws_sdk_call('sts get-caller-identity', options := {endpoint: 'http://127.0.0.1:9', retry: 2, timeout: 2});
+----
+3
+
+query IIIIII
+SELECT service, operation, status IS NULL, retry, backoff_ms >= 0, connection_id = current_connection_id()
+FROM duckdb_logs_parsed('AwsSdkCallRetry') ORDER BY retry;
+----
+sts	GetCallerIdentity	true	1	true	true
+sts	GetCallerIdentity	true	2	true	true
+
+# The scalar form logs too
+statement ok
+CALL truncate_duckdb_logs();
+
+query I
+SELECT aws_sdk_call('sts get-caller-identity', options := {endpoint: 'http://127.0.0.1:9', retry: 1, timeout: 2}).call_status.attempts::INTEGER;
+----
+2
+
+query I
+SELECT count(*) FROM duckdb_logs_parsed('AwsSdkCallRetry');
+----
+1
+
+# No retry, nothing logged
+statement ok
+CALL truncate_duckdb_logs();
+
+statement ok
+FROM aws_sdk_call('sts get-caller-identity', options := {endpoint: 'http://127.0.0.1:9', retry: 0, timeout: 2});
+
+query I
+SELECT count(*) FROM duckdb_logs_parsed('AwsSdkCallRetry');
+----
+0

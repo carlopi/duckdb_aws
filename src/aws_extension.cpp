@@ -3,7 +3,9 @@
 #include "aws_secret.hpp"
 #include "aws_extension.hpp"
 #include "aws_http_client.hpp"
+#include "aws_sdk_call.hpp"
 #include "aws_sdk_call_functions.hpp"
+#include "duckdb/logging/log_manager.hpp"
 #include "cloudformation_functions.hpp"
 #include "s3_functions.hpp"
 #include "s3_resource.hpp"
@@ -175,6 +177,7 @@ static void LoadInternal(ExtensionLoader &loader) {
 	                        "absent from it is unknown even when a baked model exists.",
 	                        LogicalType::VARCHAR, Value("baked"), SetAwsSdkModelsSource, SetScope::GLOBAL);
 	AwsSdkCallFunctions::Register(loader);
+	loader.GetDatabaseInstance().GetLogManager().RegisterLogType(make_uniq<AwsSdkCallRetryLogType>());
 	ScalarFunction initialized_fn("aws_sdk_initialized", {}, LogicalType::BOOLEAN, AwsSdkInitializedFunction);
 	initialized_fn.SetVolatile();
 	loader.RegisterFunction(

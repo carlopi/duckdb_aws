@@ -820,6 +820,7 @@ void AwsSdkCallVariantExec(DataChunk &args, ExpressionState &state, Vector &resu
 		job.options = ParseAwsSdkCallOptions(options_value);
 		// The hook makes backoff waits and re-sends stop when the query is cancelled.
 		AwsInstallInterruptCheck(job.options, context);
+		AwsInstallConnectionLogger(job.options, context);
 		// The scalar form makes ONE call: no auto-pagination (callers drive tokens themselves).
 		job.options.paginate = false;
 		// Its tree is built from the raw page JSON; the typed form would go unread.

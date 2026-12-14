@@ -1,5 +1,5 @@
 # name: test/sql/aws_sdk_call_retry_headers.test
-# description: every send carries botocore's amz-sdk-invocation-id and amz-sdk-request (attempt=n; max=m) headers
+# description: every send carries botocore's amz-sdk-invocation-id and amz-sdk-request (attempt=n; max=m) headers, and is logged to the calling connection
 # group: [sql]
 
 require no_extension_autoloading "EXPECTED: aws_sdk_call is not in the autoload table"
@@ -31,6 +31,13 @@ SELECT list_sort(list(request.headers['amz-sdk-request'])), count(DISTINCT reque
 FROM duckdb_logs_parsed('HTTP') WHERE request.url LIKE 'http://127.0.0.1:9%';
 ----
 ['attempt=1; max=2', 'attempt=2; max=2']	1
+
+# the requests are logged to the calling connection, with the query that made them
+query II
+SELECT bool_and(connection_id = current_connection_id()), bool_and(query_id IS NOT NULL)
+FROM duckdb_logs_parsed('HTTP') WHERE request.url LIKE 'http://127.0.0.1:9%';
+----
+true	true
 
 # dry_run sends nothing, and shows no attempt
 query I

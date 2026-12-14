@@ -534,7 +534,8 @@ static void ReserveForContentLength(const HTTPResponse &response, idx_t max_resp
 
 AwsRawHttpResponse PerformAwsHttpRequest(DatabaseInstance &db, const string &method, const string &url_p,
                                          const vector<pair<string, string>> &request_headers, const string &body,
-                                         idx_t timeout_seconds, idx_t max_response_bytes) {
+                                         idx_t timeout_seconds, idx_t max_response_bytes,
+                                         const shared_ptr<Logger> &logger) {
 	// Transport failures (DNS, connect, TLS, a stopped transfer) come back as INVALID
 	// responses because every request runs with try_request - those are what request_made
 	// = false (and the caller's retry loop) is for. Any exception that still escapes here
@@ -552,7 +553,9 @@ AwsRawHttpResponse PerformAwsHttpRequest(DatabaseInstance &db, const string &met
 		// httpfs_connection_caching setting, default on).
 		auto session = db.config.GetHTTPTransportManager().CreateSession(db, url);
 		auto &params = session.Parameters();
-		if (!params.logger) {
+		if (logger) {
+			params.logger = logger;
+		} else if (!params.logger) {
 			params.logger = db.GetLogManager().GlobalLoggerReference();
 		}
 		if (timeout_seconds > 0) {

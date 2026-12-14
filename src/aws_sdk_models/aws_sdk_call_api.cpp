@@ -19,6 +19,7 @@
 #include "duckdb/common/types/blob.hpp"
 #include "duckdb/common/types/uuid.hpp"
 #include "utf8proc_wrapper.hpp"
+#include "duckdb/logging/logger.hpp"
 #include "duckdb/main/client_context.hpp"
 #include "duckdb/main/http/http_util.hpp"
 #include "duckdb/main/database.hpp"
@@ -224,6 +225,51 @@ void AwsInstallInterruptCheck(AwsCallOptions &options, ClientContext &context) {
 	};
 }
 
+// The connection logger is ClientContext::logger on duckdb v2.0 and behind the Context (services) on main
+template <class CLIENT>
+static auto ConnectionLogger(CLIENT &context, int) -> decltype(context.GetContext().GetLoggerPtr()) {
+	return context.GetContext().GetLoggerPtr();
+}
+
+template <class CLIENT>
+static shared_ptr<Logger> ConnectionLogger(CLIENT &context, long) {
+	return context.logger;
+}
+
+void AwsInstallConnectionLogger(AwsCallOptions &options, ClientContext &context) {
+	if (!options.logger) {
+		options.logger = ConnectionLogger(context, 0);
+	}
+}
+
+constexpr LogLevel AwsSdkCallRetryLogType::LEVEL;
+
+AwsSdkCallRetryLogType::AwsSdkCallRetryLogType() : LogType(NAME, LEVEL, GetLogType()) {
+}
+
+LogicalType AwsSdkCallRetryLogType::GetLogType() {
+	child_list_t<LogicalType> children = {{"service", LogicalType::VARCHAR},    {"operation", LogicalType::VARCHAR},
+	                                      {"error", LogicalType::VARCHAR},      {"status", LogicalType::INTEGER},
+	                                      {"retry", LogicalType::UBIGINT},      {"request_id", LogicalType::VARCHAR},
+	                                      {"backoff_ms", LogicalType::BIGINT}};
+	return LogicalType::STRUCT(children);
+}
+
+string AwsSdkCallRetryLogType::ConstructLogMessage(const AwsRetryEvent &event) {
+	auto optional_string = [](const string &value) {
+		return value.empty() ? Value(LogicalType::VARCHAR) : Value(value);
+	};
+	child_list_t<Value> children = {
+	    {"service", Value(event.service)},
+	    {"operation", Value(event.operation)},
+	    {"error", optional_string(event.error_code)},
+	    {"status", event.http_status < 0 ? Value(LogicalType::INTEGER) : Value::INTEGER(event.http_status)},
+	    {"retry", Value::UBIGINT(event.retry)},
+	    {"request_id", optional_string(event.request_id)},
+	    {"backoff_ms", Value::BIGINT(event.backoff_ms)}};
+	return Value::STRUCT(std::move(children)).ToString();
+}
+
 std::pair<AwsCredentialsSource, string> AwsSdkCall::ResolveCredentialsAndRegion(ClientContext &context,
                                                                                 const AwsSdkOp &op, const Value &inputs,
                                                                                 const AwsCallOptions &options) {
@@ -237,6 +283,7 @@ AwsCallResult AwsSdkCall::Execute(ClientContext &context, const AwsSdkOp &op, co
 	auto resolved = ResolveCallCredentialsAndRegion(context, op, inputs, options);
 	auto run_options = options;
 	AwsInstallInterruptCheck(run_options, context);
+	AwsInstallConnectionLogger(run_options, context);
 	return Execute(db, op, inputs, payload, run_options, resolved.first, resolved.second);
 }
 
@@ -709,6 +756,7 @@ unique_ptr<AwsSdkCallPager> AwsSdkCallPager::Start(ClientContext &context, const
 	auto credentials_and_region = ResolveCallCredentialsAndRegion(context, op, inputs, options);
 	auto run_options = options;
 	AwsInstallInterruptCheck(run_options, context);
+	AwsInstallConnectionLogger(run_options, context);
 	auto result = unique_ptr<AwsSdkCallPager>(new AwsSdkCallPager());
 	result->impl = make_uniq<Impl>(db, op, inputs, payload, run_options, credentials_and_region.first,
 	                               credentials_and_region.second);
